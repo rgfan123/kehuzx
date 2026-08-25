@@ -1,7 +1,7 @@
 # MCP 工具设计文档
 
-> 状态：已实现 ✅（Phase 1 全部 11 个查询工具已落地）
-> 范围：Phase 1 —— 11 个只读查询工具（不含预演类）
+> 状态：已实现 ✅（11 个查询工具 + 受认证写入与对账工具）
+> 范围：Agent 只读事实查询；确定性 Zimu Worker 在 Approval 之后执行写入
 
 ## 运行方式
 
@@ -13,7 +13,8 @@ python -m app.mcp_server
 - 监听 `http://0.0.0.0:9100/mcp`（streamable-http，团队多人共用）
 - 代码位置：[backend/app/mcp_server.py](../backend/app/mcp_server.py)
 - 依赖：`mcp==1.29.0`（注意：**不要**升级到 2.x，会破坏 FastAPI/starlette 兼容性）
-- 客户端接入时填 URL `http://<服务器IP>:9100/mcp`（Claude Desktop / Code 均可）
+- Python：3.11–3.13；当前锁定组合不支持 Python 3.14
+- 客户端必须使用 Bearer token；生产 MCP 只在私有 Docker 网络内提供
 
 > 端口说明：默认 9000 已被本机其他进程占用，故定为 9100。
 
@@ -23,7 +24,11 @@ python -m app.mcp_server
 |--------|------|
 | Transport | HTTP/SSE，团队多人共用 |
 | 工具粒度 | 业务语义，贴近用户自然语言 |
-| 写操作 | MCP 不落库，写操作走 `preview_*` 预演（Phase 2） |
+| Agent 权限 | read token，只列出 11 个查询工具 |
+| Worker 权限 | write token，列出写工具和 `get_mcp_write_request` |
+| 写操作 | 只由确定性 Worker 在有效 Approval 之后调用 |
+| 幂等 | operation + idempotency_key，payload hash 冲突即拒绝 |
+| 对账 | request_id 精确回读；陈旧 IN_PROGRESS 进入 RECONCILIATION_REQUIRED |
 | 分页 | 不用 page/pageSize，改用 `limit`（默认 20） |
 | 命名 | `search_*`（模糊查询）/ `get_*_detail`（详情）/ `preview_*`（预演） |
 
@@ -34,6 +39,12 @@ python -m app.mcp_server
 - **时间**：ISO 格式字符串，前端/AI 自行格式化。
 - **金额**：字符串，保留两位小数（如 `"45000.00"`）。
 - **指定记录**：详情类工具接受"编号或名称"二选一，内部自动匹配。
+- **写入归因**：每个写工具都要求 `write_context`，包含 idempotency key、request ID、
+  Approval、真实操作人和 logical target。
+- **写入结果**：统一返回 `status`、`request_id`、`idempotency_key`、`result` 和错误字段。
+- **状态门禁**：`order_type` 只接受 `sample` / `formal`；订单状态只能进入下一合法阶段。
+- **失败语义**：写前失败为 `FAILED_RETRYABLE`；陈旧的执行中请求为
+  `RECONCILIATION_REQUIRED`，必须先回读，不盲目重放。
 
 ## 2. 工具清单
 

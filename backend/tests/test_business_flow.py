@@ -23,7 +23,7 @@ def test_customer_demand_template_and_pagination(client):
         "unit_price": "48.50", "pricing_unit": "kg",
     })
     assert template.status_code == 201, template.text
-    assert template.json()["status"] == "DRAFT"
+    assert template.json()["status"] == "UNSUPPLIED"
     duplicate = client.post(f"/api/templates/{template.json()['id']}/duplicate")
     assert duplicate.status_code == 201
     page = client.get("/api/templates?page=1&pageSize=5").json()

@@ -2,15 +2,13 @@ import json
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
-from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import Select, func, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session
 
 from app import models
 from app.enums import FORMAL_FLOW, SAMPLE_FLOW
-
 
 # ── Business Code ─────────────────────────────────────────────────────
 
@@ -187,8 +185,29 @@ def validate_submit(order: Any) -> None:
 
 # ── Workflow ──────────────────────────────────────────────────────────
 
+def require_order_type(order_type: str) -> str:
+    normalized = (order_type or "").strip().lower()
+    if normalized not in {"sample", "formal"}:
+        raise HTTPException(422, "ORDER_TYPE_INVALID: order_type 必须是 sample 或 formal")
+    return normalized
+
+
+def require_customer_reference(db: Session, customer_id: str | None) -> None:
+    if not customer_id:
+        return
+    exists = db.scalar(select(models.Customer.id).where(
+        models.Customer.id == customer_id,
+        models.Customer.deleted_at.is_(None),
+    ))
+    if exists is None:
+        raise HTTPException(
+            422,
+            "ENTITY_REFERENCE_INVALID: Customer 不存在或已删除",
+        )
+
+
 def workflow_config(order_type: str):
-    return SAMPLE_FLOW if order_type == "sample" else FORMAL_FLOW
+    return SAMPLE_FLOW if require_order_type(order_type) == "sample" else FORMAL_FLOW
 
 
 def advance_order(db: Session, order: Any, order_type: str, operator: str = "系统", notes: str | None = None) -> Any:
@@ -414,6 +433,7 @@ def _to_datetime(v: Any) -> datetime | None:
 
 
 def _get_order_service(db: Session, order_type: str, order_id: str) -> Any:
+    order_type = require_order_type(order_type)
     model = models.SampleOrder if order_type == "sample" else models.FormalOrder
     order = db.scalar(select(model).where(model.id == order_id, model.deleted_at.is_(None)))
     if not order:
@@ -461,6 +481,7 @@ def _apply_item_fields(item: Any, data: dict) -> None:
 
 
 def _build_order_item(order_type: str, data: dict) -> Any:
+    order_type = require_order_type(order_type)
     item = models.SampleOrderItem() if order_type == "sample" else models.FormalOrderItem()
     _apply_item_fields(item, data)
     return item
@@ -500,11 +521,13 @@ def update_customer_service(db: Session, customer_id: str, operator: str, **fiel
 
 def create_order_draft_service(db: Session, order_type: str, operator: str, data: dict) -> Any:
     """创建订单草稿（is_submitted=False）。order_type 为 sample/formal。"""
+    order_type = require_order_type(order_type)
     model = models.SampleOrder if order_type == "sample" else models.FormalOrder
     prefix = "SO" if order_type == "sample" else "FO"
     name = (data.get("name") or "").strip()
     if not name:
         raise HTTPException(422, "订单名称必填")
+    require_customer_reference(db, data.get("customer_id"))
     order = model(code=business_code(prefix, db))
     _apply_order_header(order, data)
     for item_data in data.get("items") or []:
@@ -518,9 +541,12 @@ def create_order_draft_service(db: Session, order_type: str, operator: str, data
 
 def update_order_draft_service(db: Session, order_type: str, order_id: str, operator: str, patch: dict) -> Any:
     """更新订单草稿。已提交订单拒绝按草稿编辑。"""
+    order_type = require_order_type(order_type)
     order = _get_order_service(db, order_type, order_id)
     if order.is_submitted:
         raise HTTPException(409, "已提交订单不能按草稿编辑")
+    if patch.get("customer_id") is not None:
+        require_customer_reference(db, patch["customer_id"])
     old_data = {"name": order.name, "customer_id": order.customer_id,
                 "delivery_date": str(order.delivery_date) if order.delivery_date else None}
     _apply_order_header(order, {k: v for k, v in patch.items() if k in ORDER_HEADER_FIELDS and v is not None})
@@ -536,6 +562,7 @@ def update_order_draft_service(db: Session, order_type: str, order_id: str, oper
 
 def submit_order_service(db: Session, order_type: str, order_id: str, operator: str) -> Any:
     """确认订单：草稿 → 正式（is_submitted=True + 进入第一流程状态）。幂等。"""
+    order_type = require_order_type(order_type)
     order = _get_order_service(db, order_type, order_id)
     if order.is_submitted:
         return order
@@ -566,6 +593,15 @@ def update_business_status_service(db: Session, entity_type: str, entity_id: str
         if status not in valid:
             raise HTTPException(409, f"无效状态，允许值：{valid}")
         old_status = order.workflow_status
+        if status == old_status:
+            return order
+        current_index = valid.index(old_status) if old_status in valid else -1
+        target_index = valid.index(status)
+        if current_index < 0 or target_index != current_index + 1:
+            raise HTTPException(
+                409,
+                "STATUS_TRANSITION_INVALID: 订单状态只能推进到下一合法阶段",
+            )
         order.workflow_status = status
         order.version += 1
         db.add(models.OrderWorkflowLog(
