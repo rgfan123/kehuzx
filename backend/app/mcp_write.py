@@ -32,6 +32,12 @@ class VerifiedApproval(BaseModel):
     operator_id: str
     operator_name: str
     logical_target: str
+    operation: str
+    payload_hash: str
+    draft_version: int = Field(ge=1)
+    request_id: str
+    idempotency_key: str
+    exp: int
 
 
 class WriteRequestStatus(StrEnum):
@@ -51,7 +57,11 @@ class WriteClaim:
     response: dict[str, Any] | None = None
 
 
-def verify_approval_grant(context: McpWriteContext) -> VerifiedApproval:
+def verify_approval_grant(
+    context: McpWriteContext,
+    operation: str,
+    payload_hash: str,
+) -> VerifiedApproval:
     signing_key = settings.mcp_approval_signing_key
     if not signing_key:
         raise ToolError("APPROVAL_GRANT_INVALID: 未配置 Approval grant 验签密钥")
@@ -68,12 +78,33 @@ def verify_approval_grant(context: McpWriteContext) -> VerifiedApproval:
         raise ToolError("APPROVAL_GRANT_INVALID: Approval grant 无效或已过期") from exc
     if approval.logical_target != context.logical_target:
         raise ToolError("APPROVAL_GRANT_INVALID: Approval grant 与逻辑目标不一致")
+    if (
+        approval.operation != operation
+        or approval.payload_hash != payload_hash
+        or approval.request_id != context.request_id
+        or approval.idempotency_key != context.idempotency_key
+    ):
+        raise ToolError("APPROVAL_GRANT_INVALID: Approval grant 与操作或 payload 不一致")
     return approval
 
 
 def _payload_hash(payload: dict[str, Any]) -> str:
+    def normalize(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: normalize(item)
+                for key, item in value.items()
+                if item is not None and item != []
+            }
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    normalized = normalize(payload)
     canonical = json.dumps(
-        payload,
+        normalized,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -140,6 +171,20 @@ def _handle_existing(
     return WriteClaim(request_id=request.id)
 
 
+def _validate_existing_identity(
+    request: models.McpWriteRequest,
+    approval: VerifiedApproval,
+    client_id: str,
+) -> None:
+    if (
+        request.approval_id != approval.approval_id
+        or request.operator_id != approval.operator_id
+        or request.operator_name != approval.operator_name
+        or request.client_id != client_id
+    ):
+        raise ToolError("APPROVAL_CONTEXT_CONFLICT: 重放身份与首次请求不一致")
+
+
 def _acquire_write(
     operation: str,
     context: McpWriteContext,
@@ -148,18 +193,23 @@ def _acquire_write(
     client_id: str,
 ) -> WriteClaim:
     with SessionLocal() as db:
-        owner = db.scalar(select(models.McpWriteRequest).where(
-            models.McpWriteRequest.request_id == context.request_id,
-        ))
+        owner = db.scalar(
+            select(models.McpWriteRequest).where(
+                models.McpWriteRequest.request_id == context.request_id,
+            )
+        )
         if owner is not None and (
             owner.operation != operation or owner.idempotency_key != context.idempotency_key
         ):
             raise ToolError("REQUEST_ID_CONFLICT: request_id 已属于另一个写操作或幂等键")
-        existing = db.scalar(select(models.McpWriteRequest).where(
-            models.McpWriteRequest.operation == operation,
-            models.McpWriteRequest.idempotency_key == context.idempotency_key,
-        ))
+        existing = db.scalar(
+            select(models.McpWriteRequest).where(
+                models.McpWriteRequest.operation == operation,
+                models.McpWriteRequest.idempotency_key == context.idempotency_key,
+            )
+        )
         if existing is not None:
+            _validate_existing_identity(existing, approval, client_id)
             return _handle_existing(db, existing, context, payload_hash)
         request = models.McpWriteRequest(
             operation=operation,
@@ -183,6 +233,10 @@ def _acquire_write(
 
 
 def _external_entity(result: dict[str, Any]) -> tuple[str | None, str | None]:
+    if result.get("entity_type") is not None and result.get("entity_id") is not None:
+        return str(result["entity_type"]), str(result["entity_id"])
+    if result.get("target_type") is not None and result.get("target_id") is not None:
+        return str(result["target_type"]), str(result["target_id"])
     candidates = (
         ("customer", "customer_id"),
         ("sample", "sample_id"),
@@ -264,13 +318,21 @@ def execute_write(
     context: McpWriteContext,
     payload: dict[str, Any],
     action: WriteAction,
+    *,
+    expected_target: str | None = None,
+    target_prefix: str | None = None,
 ) -> dict[str, Any]:
     client_id = _require_writer()
-    approval = verify_approval_grant(context)
+    payload_hash = _payload_hash(payload)
+    approval = verify_approval_grant(context, operation, payload_hash)
+    if expected_target is not None and context.logical_target != expected_target:
+        raise ToolError("APPROVAL_GRANT_INVALID: logical target 与工具参数不一致")
+    if target_prefix is not None and not context.logical_target.startswith(target_prefix):
+        raise ToolError("APPROVAL_GRANT_INVALID: logical target 类型与工具不一致")
     claim = _acquire_write(
         operation,
         context,
-        _payload_hash(payload),
+        payload_hash,
         approval,
         client_id,
     )

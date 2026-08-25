@@ -678,9 +678,15 @@ def update_commercial_terms_service(db: Session, operator: str, *, customer_id: 
         raise HTTPException(422, "customer_id 或 order_id 至少提供一个")
     if customer_id:
         require_customer_reference(db, customer_id)
+    order = None
     if order_id:
         order_type = require_order_type(order_type)
-        _get_order_service(db, order_type, order_id)
+        order = _get_order_service(db, order_type, order_id)
+    if customer_id and order is not None and order.customer_id != customer_id:
+        raise HTTPException(
+            422,
+            "ENTITY_REFERENCE_INVALID: 订单不属于指定客户",
+        )
     query = select(models.CommercialTerms).order_by(models.CommercialTerms.created_at.desc())
     query = query.where(models.CommercialTerms.customer_id == customer_id) if customer_id \
         else query.where(models.CommercialTerms.customer_id.is_(None))

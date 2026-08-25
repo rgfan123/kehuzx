@@ -85,6 +85,17 @@ def _has_scope(scope: str) -> bool:
     return access_token is not None and scope in access_token.scopes
 
 
+def _canonical_business_entity_type(entity_type: str) -> str:
+    normalized = (entity_type or "").strip().lower()
+    if normalized in {"sample", "sample_order"}:
+        return "sample"
+    if normalized in {"formal", "formal_order", "order"}:
+        return "formal"
+    if normalized in {"demand", "customer_demand", "customer_requirement"}:
+        return "demand"
+    return normalized
+
+
 class ScopedFastMCP(FastMCP):
     """Keep write tools outside the Agent-facing MCP interface."""
 
@@ -759,7 +770,9 @@ def create_customer(
         )
         return {"customer_id": customer.id, "code": customer.code, "name": customer.name}
 
-    return execute_write("create_customer", write_context, payload, action)
+    return execute_write(
+        "create_customer", write_context, payload, action, target_prefix="customer:"
+    )
 
 
 # ── 写工具 2：更新客户 ──────────────────────────────────────────────────
@@ -807,7 +820,13 @@ def update_customer(
         )
         return {"customer_id": customer.id, "code": customer.code, "name": customer.name}
 
-    return execute_write("update_customer", write_context, payload, action)
+    return execute_write(
+        "update_customer",
+        write_context,
+        payload,
+        action,
+        expected_target=f"customer:{customer_id}",
+    )
 
 
 # ── 写工具 3：创建订单草稿 ──────────────────────────────────────────────
@@ -848,7 +867,13 @@ def create_order_draft(
         })
         return {"order_id": order.id, "order_no": order.code, "type": order_type, "status": "draft"}
 
-    return execute_write("create_order_draft", write_context, payload, action)
+    return execute_write(
+        "create_order_draft",
+        write_context,
+        payload,
+        action,
+        target_prefix=f"{order_type.strip().lower()}:",
+    )
 
 
 # ── 写工具 4：更新订单草稿 ──────────────────────────────────────────────
@@ -892,7 +917,13 @@ def update_order_draft(
         })
         return {"order_id": order.id, "order_no": order.code, "status": "draft"}
 
-    return execute_write("update_order_draft", write_context, payload, action)
+    return execute_write(
+        "update_order_draft",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{order_type.strip().lower()}:{order_id}",
+    )
 
 
 # ── 写工具 5：确认订单 ──────────────────────────────────────────────────
@@ -909,7 +940,13 @@ def confirm_order(write_context: McpWriteContext, order_type: str, order_id: str
         return {"order_id": order.id, "order_no": order.code,
                 "status": order.workflow_status, "is_submitted": True}
 
-    return execute_write("confirm_order", write_context, payload, action)
+    return execute_write(
+        "confirm_order",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{order_type.strip().lower()}:{order_id}",
+    )
 
 
 # ── 写工具 6：创建样品需求 ──────────────────────────────────────────────
@@ -971,7 +1008,9 @@ def create_sample_request(
         })
         return {"sample_id": order.id, "sample_no": order.code, "status": "draft"}
 
-    return execute_write("create_sample_request", write_context, payload, action)
+    return execute_write(
+        "create_sample_request", write_context, payload, action, target_prefix="sample:"
+    )
 
 
 # ── 写工具 7：更新样品 ──────────────────────────────────────────────────
@@ -1021,7 +1060,13 @@ def update_sample(
         return {"sample_id": sample.id, "sample_no": sample.code,
                 "status": sample.workflow_status or "draft"}
 
-    return execute_write("update_sample", write_context, payload, action)
+    return execute_write(
+        "update_sample",
+        write_context,
+        payload,
+        action,
+        expected_target=f"sample:{sample_id}",
+    )
 
 
 # ── 写工具 8：更新业务状态 ──────────────────────────────────────────────
@@ -1051,7 +1096,13 @@ def update_business_status(
         current = getattr(obj, "status", None) or getattr(obj, "workflow_status", None)
         return {"entity_type": entity_type, "entity_id": entity_id, "status": current}
 
-    return execute_write("update_business_status", write_context, payload, action)
+    return execute_write(
+        "update_business_status",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{_canonical_business_entity_type(entity_type)}:{entity_id}",
+    )
 
 
 # ── 写工具 9：商务条件 ──────────────────────────────────────────────────
@@ -1101,7 +1152,18 @@ def update_commercial_terms(
         )
         return {"term_id": term.id, "customer_id": term.customer_id, "order_id": term.order_id}
 
-    return execute_write("update_commercial_terms", write_context, payload, action)
+    expected_target = (
+        f"{(order_type or '').strip().lower()}:{order_id}"
+        if order_id
+        else f"customer:{customer_id}"
+    )
+    return execute_write(
+        "update_commercial_terms",
+        write_context,
+        payload,
+        action,
+        expected_target=expected_target,
+    )
 
 
 # ── 写工具 10：追加备注 ─────────────────────────────────────────────────
@@ -1132,7 +1194,13 @@ def append_business_note(
         return {"note_id": note.id, "entity_type": note.entity_type,
                 "entity_id": note.entity_id, "created_at": _serialize(note.created_at)}
 
-    return execute_write("append_business_note", write_context, payload, action)
+    return execute_write(
+        "append_business_note",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{_canonical_business_entity_type(entity_type)}:{entity_id}",
+    )
 
 
 # ── 写工具 11：建立业务关联 ─────────────────────────────────────────────
@@ -1160,10 +1228,22 @@ def link_business_entities(
     def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         link_business_entities_service(db, source_type, source_id, target_type, target_id,
                                        relation_type, approval.operator_name)
-        return {"linked": True, "source_id": source_id, "target_id": target_id,
-                "relation_type": relation_type}
+        return {
+            "linked": True,
+            "source_type": _canonical_business_entity_type(source_type),
+            "source_id": source_id,
+            "target_type": _canonical_business_entity_type(target_type),
+            "target_id": target_id,
+            "relation_type": relation_type,
+        }
 
-    return execute_write("link_business_entities", write_context, payload, action)
+    return execute_write(
+        "link_business_entities",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{_canonical_business_entity_type(target_type)}:{target_id}",
+    )
 
 
 # ── 写请求对账 ────────────────────────────────────────────────────────
