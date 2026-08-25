@@ -1,3 +1,9 @@
+from sqlalchemy import select
+
+from app import models
+from app.database import SessionLocal
+
+
 def create_customer(client):
     response = client.post("/api/customers", json={
         "name": "海港餐饮", "company_name": "海港餐饮有限公司", "contact_name": "陈经理",
@@ -176,3 +182,49 @@ def test_hard_delete_removes_records_but_keeps_copied_order_snapshot(client):
     assert snapshot["source_template_id"] is None
     assert client.delete(f"/api/demands/{demand['id']}").status_code == 204
     assert client.get(f"/api/demands/{demand['id']}").status_code == 404
+
+
+def test_reference_cleanup_invalidates_the_parent_order_version(client):
+    customer = create_customer(client)
+    supplier = client.post(
+        "/api/suppliers", json={"name": "待清理供应商", "status": "合作中"}
+    ).json()
+    template = client.post(
+        "/api/templates",
+        json={
+            "name": "待清理模板",
+            "customer_id": customer["id"],
+            "product_name": "牛肉",
+        },
+    ).json()
+    order = client.post(
+        "/api/formal-orders",
+        json={
+            "name": "来源清理版本订单",
+            "customer_id": customer["id"],
+            "items": [
+                {
+                    "source_template_id": template["id"],
+                    "supplier_id": supplier["id"],
+                }
+            ],
+        },
+    ).json()
+    with SessionLocal() as db:
+        item = db.scalar(
+            select(models.FormalOrderItem).where(
+                models.FormalOrderItem.order_id == order["id"]
+            )
+        )
+        item.source_template_id = template["id"]
+        db.commit()
+
+    assert client.delete(f"/api/templates/{template['id']}").status_code == 204
+    after_template = client.get(f"/api/formal-orders/{order['id']}").json()
+    assert after_template["version"] == order["version"] + 1
+    assert after_template["items"][0]["source_template_id"] is None
+
+    assert client.delete(f"/api/suppliers/{supplier['id']}").status_code == 204
+    after_supplier = client.get(f"/api/formal-orders/{order['id']}").json()
+    assert after_supplier["version"] == order["version"] + 2
+    assert after_supplier["items"][0]["supplier_id"] is None

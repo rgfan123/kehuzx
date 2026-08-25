@@ -456,7 +456,10 @@ def _to_datetime(v: Any) -> datetime | None:
         return None
     if isinstance(v, datetime):
         return v
-    return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, "PAYLOAD_INVALID: 日期时间格式无效") from exc
 
 
 def _get_order_service(
@@ -658,7 +661,7 @@ def update_business_status_service(db: Session, entity_type: str, entity_id: str
     t = (entity_type or "").lower()
     if t in ("sample", "sample_order", "formal", "formal_order", "order"):
         order_type = "sample" if t.startswith("sample") else "formal"
-        order = _get_order_service(db, order_type, entity_id)
+        order = _get_order_service(db, order_type, entity_id, for_update=True)
         if not order.is_submitted:
             raise HTTPException(409, "草稿订单不能更新流程状态，请先确认")
         if order.is_suspended:
@@ -746,7 +749,7 @@ def update_commercial_terms_service(db: Session, operator: str, *, customer_id: 
         else query.where(models.CommercialTerms.customer_id.is_(None))
     query = query.where(models.CommercialTerms.order_id == order_id) if order_id \
         else query.where(models.CommercialTerms.order_id.is_(None))
-    term = db.scalar(query)
+    term = db.scalar(query.with_for_update())
     if not term:
         term = models.CommercialTerms(customer_id=customer_id, order_type=order_type, order_id=order_id)
         db.add(term)
@@ -765,15 +768,15 @@ def link_business_entities_service(db: Session, source_type: str, source_id: str
     t = (target_type or "").lower()
     r = (relation_type or "").lower()
     if s in ("sample", "sample_order") and t in ("formal", "formal_order") and r in ("converted_to", "source"):
-        sample = require_business_entity(db, "sample", source_id)
-        formal = db.scalar(select(models.FormalOrder).where(
-            models.FormalOrder.id == target_id, models.FormalOrder.deleted_at.is_(None)))
-        if not formal:
-            raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 正式订单不存在或已删除")
+        sample = _get_order_service(db, "sample", source_id, for_update=True)
+        formal = _get_order_service(db, "formal", target_id, for_update=True)
+        if formal.is_submitted:
+            raise HTTPException(409, "已提交正式订单不能修改来源关联")
         if sample.customer_id is None or formal.customer_id is None \
                 or sample.customer_id != formal.customer_id:
             raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 样品与正式订单客户不一致")
         formal.source_sample_order_id = source_id
+        formal.version += 1
         save_log(db, "order", formal.id, formal.name, "link", operator, formal.code,
                  None, {"source_sample_order_id": source_id})
         return formal

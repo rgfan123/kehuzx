@@ -16,7 +16,29 @@ depends_on = None
 
 
 def upgrade() -> None:
-    if "mcp_write_requests" in sa.inspect(op.get_bind()).get_table_names():
+    inspector = sa.inspect(op.get_bind())
+    tables = inspector.get_table_names()
+    if "commercial_terms" in tables:
+        indexes = {index["name"] for index in inspector.get_indexes("commercial_terms")}
+        if "uq_commercial_terms_order" not in indexes:
+            op.create_index(
+                "uq_commercial_terms_order",
+                "commercial_terms",
+                ["order_type", "order_id"],
+                unique=True,
+                sqlite_where=sa.text("order_id IS NOT NULL"),
+                postgresql_where=sa.text("order_id IS NOT NULL"),
+            )
+        if "uq_commercial_terms_customer_default" not in indexes:
+            op.create_index(
+                "uq_commercial_terms_customer_default",
+                "commercial_terms",
+                ["customer_id"],
+                unique=True,
+                sqlite_where=sa.text("order_id IS NULL AND customer_id IS NOT NULL"),
+                postgresql_where=sa.text("order_id IS NULL AND customer_id IS NOT NULL"),
+            )
+    if "mcp_write_requests" in tables:
         return
     op.create_table(
         "mcp_write_requests",

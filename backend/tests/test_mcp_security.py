@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from jose import jwt
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session as SqlAlchemySession
 
 from app import mcp_server as mcp_server_module
@@ -465,6 +465,18 @@ def test_full_write_journey_is_attributed_and_idempotent(mcp_client):
             "notes": "来源于已确认跟进",
         },
     )
+    linked_formal = _successful_write(
+        mcp_client,
+        "link_business_entities",
+        {
+            "write_context": _write_context("sample-link", f"formal:{formal['order_id']}"),
+            "source_type": "sample",
+            "source_id": sample["sample_id"],
+            "target_type": "formal",
+            "target_id": formal["order_id"],
+            "relation_type": "converted_to",
+        },
+    )
     _successful_write(
         mcp_client,
         "update_commercial_terms",
@@ -492,7 +504,7 @@ def test_full_write_journey_is_attributed_and_idempotent(mcp_client):
             "write_context": _write_context(
                 "formal-confirm",
                 f"formal:{formal['order_id']}",
-                updated_formal["version"],
+                linked_formal["version"],
             ),
             "order_type": "formal",
             "order_id": formal["order_id"],
@@ -510,19 +522,6 @@ def test_full_write_journey_is_attributed_and_idempotent(mcp_client):
             "status": "合作中",
         },
     )
-    _successful_write(
-        mcp_client,
-        "link_business_entities",
-        {
-            "write_context": _write_context("sample-link", f"formal:{formal['order_id']}"),
-            "source_type": "sample",
-            "source_id": sample["sample_id"],
-            "target_type": "formal",
-            "target_id": formal["order_id"],
-            "relation_type": "converted_to",
-        },
-    )
-
     logs = _call_tool(
         mcp_client,
         "test-read-token",
@@ -850,6 +849,32 @@ def test_malformed_business_values_are_permanent_payload_rejections(mcp_client):
     )
     assert json.loads(readback["content"][0]["text"])["status"] == "FAILED"
 
+    customer = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("invalid-time-customer", "customer:invalid-time"),
+            "customer_name": "时间格式客户",
+        },
+    )
+    note_context = _write_context(
+        "invalid-time-note", f"customer:{customer['customer_id']}"
+    )
+    note = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "append_business_note",
+        {
+            "write_context": note_context,
+            "entity_type": "customer",
+            "entity_id": customer["customer_id"],
+            "content": "无效时间不能重试",
+            "occurred_at": "not-a-time",
+        },
+    )
+    assert note["isError"] is True
+    assert "PAYLOAD_INVALID" in note["content"][0]["text"]
+
 
 def test_production_configuration_rejects_repository_default_secrets():
     with pytest.raises(ValidationError, match="production secrets"):
@@ -934,17 +959,17 @@ def test_retryable_technical_failure_can_replay_the_same_authorized_request(
     assert replay_payload["result"]["name"] == "技术故障重试客户"
 
 
-def test_failure_recovery_exception_is_sanitized_and_left_for_reconciliation(
+def test_failure_recovery_cas_miss_is_sanitized_and_left_for_reconciliation(
     mcp_client, monkeypatch
 ):
     def fail_action(*args, **kwargs):
         raise RuntimeError("action password=action-secret")
 
-    def fail_recovery(*args, **kwargs):
-        raise RuntimeError("recovery password=recovery-secret")
+    def lose_recovery_race(*args, **kwargs):
+        return False
 
     monkeypatch.setattr(mcp_server_module, "create_customer_service", fail_action)
-    monkeypatch.setattr("app.mcp_write._mark_failure", fail_recovery)
+    monkeypatch.setattr("app.mcp_write._mark_failure", lose_recovery_race)
     context = _write_context("recovery-failure", "customer:recovery-failure")
 
     result = _call_tool(
@@ -958,7 +983,26 @@ def test_failure_recovery_exception_is_sanitized_and_left_for_reconciliation(
     text = result["content"][0]["text"]
     assert "WRITE_RECOVERY_UNCERTAIN" in text
     assert "action-secret" not in text
-    assert "recovery-secret" not in text
+
+
+def test_commercial_terms_have_one_current_row_per_logical_target():
+    with SessionLocal() as db:
+        db.add_all(
+            [
+                models.CommercialTerms(
+                    order_type="formal",
+                    order_id="same-order",
+                    operator="operator-1",
+                ),
+                models.CommercialTerms(
+                    order_type="formal",
+                    order_id="same-order",
+                    operator="operator-2",
+                ),
+            ]
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
 
 
 def test_commit_ack_loss_reads_back_committed_success(mcp_client, monkeypatch):
@@ -1314,6 +1358,68 @@ def test_rest_draft_edit_invalidates_an_older_mcp_confirmation_grant(mcp_client,
         },
     )
 
+    assert stale["isError"] is True
+    assert "ORDER_VERSION_CONFLICT" in stale["content"][0]["text"]
+
+
+def test_sample_link_invalidates_an_older_mcp_confirmation_grant(mcp_client):
+    customer = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("link-fence-customer", "customer:link-fence"),
+            "customer_name": "来源版本围栏客户",
+        },
+    )
+    sample = _successful_write(
+        mcp_client,
+        "create_sample_request",
+        {
+            "write_context": _write_context("link-fence-sample", "sample:link-fence"),
+            "customer_id": customer["customer_id"],
+            "sample_name": "来源版本围栏样品",
+        },
+    )
+    formal = _successful_write(
+        mcp_client,
+        "create_order_draft",
+        {
+            "write_context": _write_context("link-fence-formal", "formal:link-fence"),
+            "order_type": "formal",
+            "name": "来源版本围栏订单",
+            "customer_id": customer["customer_id"],
+            "delivery_date": "2026-10-03",
+            "items": [{"product_name": "牛肉", "quantity_per_unit": 1, "unit_count": 1}],
+        },
+    )
+    linked = _successful_write(
+        mcp_client,
+        "link_business_entities",
+        {
+            "write_context": _write_context("link-fence-link", f"formal:{formal['order_id']}"),
+            "source_type": "sample",
+            "source_id": sample["sample_id"],
+            "target_type": "formal",
+            "target_id": formal["order_id"],
+            "relation_type": "converted_to",
+        },
+    )
+    assert linked["version"] == formal["version"] + 1
+
+    stale = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "confirm_order",
+        {
+            "write_context": _write_context(
+                "link-fence-confirm",
+                f"formal:{formal['order_id']}",
+                formal["version"],
+            ),
+            "order_type": "formal",
+            "order_id": formal["order_id"],
+        },
+    )
     assert stale["isError"] is True
     assert "ORDER_VERSION_CONFLICT" in stale["content"][0]["text"]
 

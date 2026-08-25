@@ -280,7 +280,7 @@ def _external_entity(result: dict[str, Any], logical_target: str) -> tuple[str |
     return None, None
 
 
-def _mark_failure(request_id: str, status: WriteRequestStatus, exc: Exception) -> None:
+def _mark_failure(request_id: str, status: WriteRequestStatus, exc: Exception) -> bool:
     if isinstance(exc, HTTPException):
         error_code = f"HTTP_{exc.status_code}"
         error_message = str(exc.detail)
@@ -288,7 +288,7 @@ def _mark_failure(request_id: str, status: WriteRequestStatus, exc: Exception) -
         error_code = type(exc).__name__
         error_message = "写请求在提交前失败，可安全重试"
     with SessionLocal() as db:
-        db.execute(
+        result = db.execute(
             update(models.McpWriteRequest)
             .where(
                 models.McpWriteRequest.id == request_id,
@@ -301,6 +301,7 @@ def _mark_failure(request_id: str, status: WriteRequestStatus, exc: Exception) -
             )
         )
         db.commit()
+        return result.rowcount == 1
 
 
 def _recover_failure(
@@ -314,8 +315,7 @@ def _recover_failure(
     except Exception:
         pass
     try:
-        _mark_failure(request_id, status, exc)
-        return True
+        return _mark_failure(request_id, status, exc)
     except Exception:
         return False
 
@@ -372,11 +372,19 @@ def _perform_write(
             db.commit()
         except IntegrityError as exc:
             rejection = HTTPException(409, "DATABASE_CONFLICT_RETRYABLE: 数据库冲突已明确回滚")
-            _recover_failure(db, request_id, WriteRequestStatus.FAILED_RETRYABLE, rejection)
+            if not _recover_failure(
+                db, request_id, WriteRequestStatus.FAILED_RETRYABLE, rejection
+            ):
+                raise ToolError(
+                    f"WRITE_RECOVERY_UNCERTAIN: 按 request_id={approval.request_id} 对账"
+                ) from exc
             raise ToolError("DATABASE_CONFLICT_RETRYABLE: 数据库冲突已明确回滚") from exc
         except DataError as exc:
             rejection = HTTPException(422, "DATABASE_WRITE_REJECTED: 数据库明确拒绝写入")
-            _recover_failure(db, request_id, WriteRequestStatus.FAILED, rejection)
+            if not _recover_failure(db, request_id, WriteRequestStatus.FAILED, rejection):
+                raise ToolError(
+                    f"WRITE_RECOVERY_UNCERTAIN: 按 request_id={approval.request_id} 对账"
+                ) from exc
             raise ToolError("DATABASE_WRITE_REJECTED: 数据库明确拒绝写入") from exc
         except Exception:
             try:

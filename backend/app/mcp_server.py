@@ -1261,8 +1261,15 @@ def link_business_entities(
     }
 
     def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
-        link_business_entities_service(db, source_type, source_id, target_type, target_id,
-                                       relation_type, approval.operator_name)
+        target = link_business_entities_service(
+            db,
+            source_type,
+            source_id,
+            target_type,
+            target_id,
+            relation_type,
+            approval.operator_name,
+        )
         return {
             "linked": True,
             "source_type": _canonical_business_entity_type(source_type),
@@ -1270,6 +1277,7 @@ def link_business_entities(
             "target_type": _canonical_business_entity_type(target_type),
             "target_id": target_id,
             "relation_type": relation_type,
+            "version": target.version,
         }
 
     return execute_write(

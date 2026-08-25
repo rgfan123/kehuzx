@@ -8,11 +8,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -312,6 +314,23 @@ class BusinessNote(Base):
 
 class CommercialTerms(Base):
     __tablename__ = "commercial_terms"
+    __table_args__ = (
+        Index(
+            "uq_commercial_terms_order",
+            "order_type",
+            "order_id",
+            unique=True,
+            sqlite_where=text("order_id IS NOT NULL"),
+            postgresql_where=text("order_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_commercial_terms_customer_default",
+            "customer_id",
+            unique=True,
+            sqlite_where=text("order_id IS NULL AND customer_id IS NOT NULL"),
+            postgresql_where=text("order_id IS NULL AND customer_id IS NOT NULL"),
+        ),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_str)
     customer_id: Mapped[str | None] = mapped_column(ForeignKey("customers.id"), nullable=True, index=True)
     order_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
