@@ -40,11 +40,13 @@ python -m app.mcp_server
 - **金额**：字符串，保留两位小数（如 `"45000.00"`）。
 - **指定记录**：详情类工具接受"编号或名称"二选一，内部自动匹配。
 - **写入归因**：每个写工具都要求 `write_context`，包含 idempotency key、request ID、
-  Approval、真实操作人和 logical target。
+  logical target 和 Zimu 签发的短期 Approval grant；Kehuzx 验签后才提取 Approval 与真实操作人。
 - **写入结果**：统一返回 `status`、`request_id`、`idempotency_key`、`result` 和错误字段。
 - **状态门禁**：`order_type` 只接受 `sample` / `formal`；订单状态只能进入下一合法阶段。
-- **失败语义**：写前失败为 `FAILED_RETRYABLE`；陈旧的执行中请求为
-  `RECONCILIATION_REQUIRED`，必须先回读，不盲目重放。
+- **失败语义**：明确业务拒绝为 `FAILED`；确定未提交的技术失败为 `FAILED_RETRYABLE`；
+  commit 结果不确定或陈旧的执行中请求为 `RECONCILIATION_REQUIRED`，必须先回读，不盲目重放。
+- **精确回读**：`get_mcp_write_request` 支持 request ID 或已落库外部实体类型/ID；
+  返回 payload hash、Approval、真实操作人、首次结果和错误状态。
 
 ## 2. 工具清单
 

@@ -13,6 +13,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from fastapi import HTTPException
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
@@ -25,7 +26,7 @@ from app import models
 from app.config import settings
 from app.database import SessionLocal
 from app.enums import FORMAL_FLOW_TEXT, SAMPLE_FLOW_TEXT
-from app.mcp_write import McpWriteContext, execute_write, get_write_request
+from app.mcp_write import McpWriteContext, VerifiedApproval, execute_write, get_write_request
 from app.services import (
     PRODUCT_FIELD_NAMES,
     append_business_note_service,
@@ -749,9 +750,9 @@ def create_customer(
         "remark": remark,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         customer = create_customer_service(
-            db, write_context.operator_name, name=customer_name,
+            db, approval.operator_name, name=customer_name,
             company_name=company_name, contact_name=contact_name, phone=phone,
             wechat=wechat, address=address, industry=industry, category=category,
             status=status, source=source, notes=remark,
@@ -797,9 +798,9 @@ def update_customer(
         "remark": remark,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         customer = update_customer_service(
-            db, customer_id, write_context.operator_name,
+            db, customer_id, approval.operator_name,
             name=customer_name, company_name=company_name, contact_name=contact_name,
             phone=phone, wechat=wechat, address=address, industry=industry,
             category=category, status=status, source=source, notes=remark,
@@ -839,8 +840,8 @@ def create_order_draft(
         "items": items or [],
     }
 
-    def action(db: Session) -> dict[str, Any]:
-        order = create_order_draft_service(db, order_type, write_context.operator_name, {
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
+        order = create_order_draft_service(db, order_type, approval.operator_name, {
             "name": name, "customer_id": customer_id, "delivery_date": delivery_date,
             "delivery_address": delivery_address, "settlement_period": settlement_period,
             "settlement_method": settlement_method, "notes": notes, "items": items or [],
@@ -882,9 +883,9 @@ def update_order_draft(
         "items": items,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         order = update_order_draft_service(
-            db, order_type, order_id, write_context.operator_name, {
+            db, order_type, order_id, approval.operator_name, {
             "name": name, "customer_id": customer_id, "delivery_date": delivery_date,
             "delivery_address": delivery_address, "settlement_period": settlement_period,
             "settlement_method": settlement_method, "notes": notes, "items": items,
@@ -903,8 +904,8 @@ def confirm_order(write_context: McpWriteContext, order_type: str, order_id: str
     _require_write()
     payload = {"order_type": order_type, "order_id": order_id}
 
-    def action(db: Session) -> dict[str, Any]:
-        order = submit_order_service(db, order_type, order_id, write_context.operator_name)
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
+        order = submit_order_service(db, order_type, order_id, approval.operator_name)
         return {"order_id": order.id, "order_no": order.code,
                 "status": order.workflow_status, "is_submitted": True}
 
@@ -949,7 +950,7 @@ def create_sample_request(
         "remark": remark,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         note_parts = []
         if testing_date:
             note_parts.append(f"测试日期:{testing_date}")
@@ -957,7 +958,7 @@ def create_sample_request(
             note_parts.append(f"要求:{requirements}")
         if remark:
             note_parts.append(remark)
-        order = create_order_draft_service(db, "sample", write_context.operator_name, {
+        order = create_order_draft_service(db, "sample", approval.operator_name, {
             "name": sample_name or product_name or "样品需求",
             "customer_id": customer_id,
             "delivery_date": expected_delivery_date or requested_date,
@@ -997,13 +998,13 @@ def update_sample(
         "remark": remark,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         sample = _get_sample(db, sample_id)
         if not sample:
-            return {"error": "样品不存在"}
+            raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 样品不存在或已删除")
         if status:
             update_business_status_service(
-                db, "sample", sample_id, status, write_context.operator_name, remark=remark
+                db, "sample", sample_id, status, approval.operator_name, remark=remark
             )
         note_parts = []
         if final_specification:
@@ -1014,7 +1015,7 @@ def update_sample(
             note_parts.append(f"客户反馈:{customer_feedback}")
         if note_parts:
             append_business_note_service(db, "sample", sample_id, "\n".join(note_parts),
-                                         write_context.operator_name, source="sample_update")
+                                         approval.operator_name, source="sample_update")
         db.flush()
         db.refresh(sample)
         return {"sample_id": sample.id, "sample_no": sample.code,
@@ -1043,9 +1044,9 @@ def update_business_status(
         "remark": remark,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         obj = update_business_status_service(
-            db, entity_type, entity_id, status, write_context.operator_name, remark
+            db, entity_type, entity_id, status, approval.operator_name, remark
         )
         current = getattr(obj, "status", None) or getattr(obj, "workflow_status", None)
         return {"entity_type": entity_type, "entity_id": entity_id, "status": current}
@@ -1089,9 +1090,9 @@ def update_commercial_terms(
         "remark": remark,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         term = update_commercial_terms_service(
-            db, write_context.operator_name,
+            db, approval.operator_name,
             customer_id=customer_id, order_type=order_type, order_id=order_id,
             payment_terms=payment_terms, reconciliation_date=reconciliation_date,
             payment_date=payment_date, credit_days=credit_days,
@@ -1125,9 +1126,9 @@ def append_business_note(
         "occurred_at": occurred_at,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         note = append_business_note_service(db, entity_type, entity_id, content,
-                                            write_context.operator_name, source, occurred_at)
+                                            approval.operator_name, source, occurred_at)
         return {"note_id": note.id, "entity_type": note.entity_type,
                 "entity_id": note.entity_id, "created_at": _serialize(note.created_at)}
 
@@ -1156,9 +1157,9 @@ def link_business_entities(
         "relation_type": relation_type,
     }
 
-    def action(db: Session) -> dict[str, Any]:
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         link_business_entities_service(db, source_type, source_id, target_type, target_id,
-                                       relation_type, write_context.operator_name)
+                                       relation_type, approval.operator_name)
         return {"linked": True, "source_id": source_id, "target_id": target_id,
                 "relation_type": relation_type}
 
@@ -1169,10 +1170,14 @@ def link_business_entities(
 
 
 @mcp.tool()
-def get_mcp_write_request(request_id: str) -> dict:
+def get_mcp_write_request(
+    request_id: str | None = None,
+    external_entity_type: str | None = None,
+    external_entity_id: str | None = None,
+) -> dict:
     """按 Zimu request_id 回读写请求的身份、幂等状态与首次结果。"""
     _require_write()
-    return get_write_request(request_id)
+    return get_write_request(request_id, external_entity_type, external_entity_id)
 
 
 if __name__ == "__main__":

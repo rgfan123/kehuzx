@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     secret_key: str = "khzx-dev-secret-change-in-production-2026"
     mcp_read_token: str | None = None
     mcp_write_token: str | None = None
+    mcp_approval_signing_key: str | None = None
     mcp_issuer_url: str = "http://localhost:9100"
     mcp_resource_server_url: str = "http://localhost:9100/mcp"
     mcp_write_in_progress_timeout_seconds: int = 30
@@ -33,6 +34,9 @@ class Settings(BaseSettings):
             or not self.mcp_write_token
             or len(self.mcp_write_token) < 32
             or self.mcp_read_token == self.mcp_write_token
+            or not self.mcp_approval_signing_key
+            or len(self.mcp_approval_signing_key) < 32
+            or self.mcp_approval_signing_key in {self.mcp_read_token, self.mcp_write_token}
         )
         if invalid:
             raise ValueError(

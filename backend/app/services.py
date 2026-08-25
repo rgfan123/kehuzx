@@ -206,6 +206,26 @@ def require_customer_reference(db: Session, customer_id: str | None) -> None:
         )
 
 
+def require_business_entity(db: Session, entity_type: str, entity_id: str) -> Any:
+    normalized = (entity_type or "").strip().lower()
+    model_by_type = {
+        "customer": models.Customer,
+        "demand": models.CustomerDemand,
+        "sample": models.SampleOrder,
+        "formal": models.FormalOrder,
+    }
+    model = model_by_type.get(normalized)
+    if model is None:
+        raise HTTPException(422, "ENTITY_TYPE_INVALID: 不支持的业务实体类型")
+    entity = db.scalar(select(model).where(
+        model.id == entity_id,
+        model.deleted_at.is_(None),
+    ))
+    if entity is None:
+        raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 业务实体不存在或已删除")
+    return entity
+
+
 def workflow_config(order_type: str):
     return SAMPLE_FLOW if require_order_type(order_type) == "sample" else FORMAL_FLOW
 
@@ -437,7 +457,7 @@ def _get_order_service(db: Session, order_type: str, order_id: str) -> Any:
     model = models.SampleOrder if order_type == "sample" else models.FormalOrder
     order = db.scalar(select(model).where(model.id == order_id, model.deleted_at.is_(None)))
     if not order:
-        raise HTTPException(404, "订单不存在")
+        raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 订单不存在或已删除")
     return order
 
 
@@ -640,6 +660,7 @@ def append_business_note_service(db: Session, entity_type: str, entity_id: str, 
     content = (content or "").strip()
     if not content:
         raise HTTPException(422, "备注内容必填")
+    require_business_entity(db, entity_type, entity_id)
     note = models.BusinessNote(
         entity_type=entity_type, entity_id=entity_id, content=content,
         source=source, occurred_at=_to_datetime(occurred_at), operator=operator,
@@ -655,6 +676,11 @@ def update_commercial_terms_service(db: Session, operator: str, *, customer_id: 
     """写入/更新商务条件。按 (customer_id, order_id) 维护一条当前记录。"""
     if not customer_id and not order_id:
         raise HTTPException(422, "customer_id 或 order_id 至少提供一个")
+    if customer_id:
+        require_customer_reference(db, customer_id)
+    if order_id:
+        order_type = require_order_type(order_type)
+        _get_order_service(db, order_type, order_id)
     query = select(models.CommercialTerms).order_by(models.CommercialTerms.created_at.desc())
     query = query.where(models.CommercialTerms.customer_id == customer_id) if customer_id \
         else query.where(models.CommercialTerms.customer_id.is_(None))
@@ -679,10 +705,11 @@ def link_business_entities_service(db: Session, source_type: str, source_id: str
     t = (target_type or "").lower()
     r = (relation_type or "").lower()
     if s in ("sample", "sample_order") and t in ("formal", "formal_order") and r in ("converted_to", "source"):
+        require_business_entity(db, "sample", source_id)
         formal = db.scalar(select(models.FormalOrder).where(
             models.FormalOrder.id == target_id, models.FormalOrder.deleted_at.is_(None)))
         if not formal:
-            raise HTTPException(404, "正式订单不存在")
+            raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 正式订单不存在或已删除")
         formal.source_sample_order_id = source_id
         save_log(db, "order", formal.id, formal.name, "link", operator, formal.code,
                  None, {"source_sample_order_id": source_id})

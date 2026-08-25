@@ -56,7 +56,8 @@ Set-Location backend
 
 MCP 地址为 `http://127.0.0.1:9100/mcp`。Agent 客户端使用 read token，只能列出
 查询工具；确定性 Worker 使用 write token，并且每次写工具调用都必须传递
-`write_context`。生产环境禁止复用仓库示例 secret，三项 secret 均须至少 32 个字符。
+`write_context`。其中 Approval grant 必须由 Zimu 使用独立签名密钥签发；生产环境禁止
+复用仓库示例 secret，JWT、read token、write token 与 Approval 签名密钥均须独立配置。
 
 ### 4. 前端
 

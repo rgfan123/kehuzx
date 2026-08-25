@@ -1,10 +1,13 @@
 import hashlib
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any
 
 from fastapi import HTTPException
+from jose import JWTError, jwt
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
@@ -20,10 +23,52 @@ from app.database import SessionLocal
 class McpWriteContext(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
     request_id: str = Field(min_length=8, max_length=128)
-    approval_id: str = Field(min_length=3, max_length=128)
-    operator_id: str = Field(min_length=3, max_length=128)
-    operator_name: str = Field(min_length=1, max_length=100)
     logical_target: str = Field(min_length=3, max_length=200)
+    approval_grant: str = Field(min_length=32)
+
+
+class VerifiedApproval(BaseModel):
+    approval_id: str
+    operator_id: str
+    operator_name: str
+    logical_target: str
+
+
+class WriteRequestStatus(StrEnum):
+    IN_PROGRESS = "IN_PROGRESS"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    FAILED_RETRYABLE = "FAILED_RETRYABLE"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+
+
+WriteAction = Callable[[Session, VerifiedApproval], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class WriteClaim:
+    request_id: str | None = None
+    response: dict[str, Any] | None = None
+
+
+def verify_approval_grant(context: McpWriteContext) -> VerifiedApproval:
+    signing_key = settings.mcp_approval_signing_key
+    if not signing_key:
+        raise ToolError("APPROVAL_GRANT_INVALID: 未配置 Approval grant 验签密钥")
+    try:
+        claims = jwt.decode(
+            context.approval_grant,
+            signing_key,
+            algorithms=["HS256"],
+            audience="kehuzx-mcp",
+            issuer="zimu",
+        )
+        approval = VerifiedApproval.model_validate(claims)
+    except (JWTError, ValueError) as exc:
+        raise ToolError("APPROVAL_GRANT_INVALID: Approval grant 无效或已过期") from exc
+    if approval.logical_target != context.logical_target:
+        raise ToolError("APPROVAL_GRANT_INVALID: Approval grant 与逻辑目标不一致")
+    return approval
 
 
 def _payload_hash(payload: dict[str, Any]) -> str:
@@ -48,112 +93,209 @@ def _envelope(request: models.McpWriteRequest) -> dict[str, Any]:
     }
 
 
-def execute_write(
-    operation: str,
-    context: McpWriteContext,
-    payload: dict[str, Any],
-    action: Callable[[Session], dict[str, Any]],
-) -> dict[str, Any]:
+def _require_writer() -> str:
     access_token = get_access_token()
     if access_token is None or "kehuzx:write" not in access_token.scopes:
         raise ToolError("当前服务身份无 Kehuzx 写权限")
+    return access_token.client_id
 
-    payload_hash = _payload_hash(payload)
+
+def _validate_existing(
+    request: models.McpWriteRequest,
+    context: McpWriteContext,
+    payload_hash: str,
+) -> None:
+    if request.payload_hash != payload_hash or request.logical_target != context.logical_target:
+        raise ToolError("IDEMPOTENCY_CONFLICT: 同一幂等键对应了不同 payload 或逻辑目标")
+
+
+def _handle_existing(
+    db: Session,
+    request: models.McpWriteRequest,
+    context: McpWriteContext,
+    payload_hash: str,
+) -> WriteClaim:
+    _validate_existing(request, context, payload_hash)
+    terminal = {
+        WriteRequestStatus.SUCCEEDED,
+        WriteRequestStatus.FAILED,
+        WriteRequestStatus.RECONCILIATION_REQUIRED,
+    }
+    if request.status in terminal:
+        return WriteClaim(response=_envelope(request))
+    if request.status == WriteRequestStatus.IN_PROGRESS:
+        stale_before = datetime.utcnow() - timedelta(
+            seconds=settings.mcp_write_in_progress_timeout_seconds
+        )
+        if request.updated_at <= stale_before:
+            request.status = WriteRequestStatus.RECONCILIATION_REQUIRED
+            request.error_code = "STALE_IN_PROGRESS"
+            request.error_message = "写请求可能已提交，必须先按请求或实体回读"
+            db.commit()
+        return WriteClaim(response=_envelope(request))
+    request.status = WriteRequestStatus.IN_PROGRESS
+    request.error_code = None
+    request.error_message = None
+    db.commit()
+    return WriteClaim(request_id=request.id)
+
+
+def _acquire_write(
+    operation: str,
+    context: McpWriteContext,
+    payload_hash: str,
+    approval: VerifiedApproval,
+    client_id: str,
+) -> WriteClaim:
     with SessionLocal() as db:
-        request_id_owner = db.scalar(select(models.McpWriteRequest).where(
+        owner = db.scalar(select(models.McpWriteRequest).where(
             models.McpWriteRequest.request_id == context.request_id,
         ))
-        if request_id_owner is not None and (
-            request_id_owner.operation != operation
-            or request_id_owner.idempotency_key != context.idempotency_key
+        if owner is not None and (
+            owner.operation != operation or owner.idempotency_key != context.idempotency_key
         ):
-            raise ToolError(
-                "REQUEST_ID_CONFLICT: request_id 已属于另一个写操作或幂等键"
-            )
+            raise ToolError("REQUEST_ID_CONFLICT: request_id 已属于另一个写操作或幂等键")
         existing = db.scalar(select(models.McpWriteRequest).where(
             models.McpWriteRequest.operation == operation,
             models.McpWriteRequest.idempotency_key == context.idempotency_key,
         ))
         if existing is not None:
-            if (
-                existing.payload_hash != payload_hash
-                or existing.logical_target != context.logical_target
-            ):
-                raise ToolError(
-                    "IDEMPOTENCY_CONFLICT: 同一幂等键对应了不同 payload 或逻辑目标"
-                )
-            if existing.status == "SUCCEEDED":
-                return _envelope(existing)
-            if existing.status == "IN_PROGRESS":
-                stale_before = datetime.utcnow() - timedelta(
-                    seconds=settings.mcp_write_in_progress_timeout_seconds
-                )
-                if existing.updated_at <= stale_before:
-                    existing.status = "RECONCILIATION_REQUIRED"
-                    existing.error_code = "STALE_IN_PROGRESS"
-                    existing.error_message = "写请求可能已提交，必须先按请求或实体回读"
-                    db.commit()
-                return _envelope(existing)
-            if existing.status == "RECONCILIATION_REQUIRED":
-                return _envelope(existing)
-            existing.status = "IN_PROGRESS"
-            existing.error_code = None
-            existing.error_message = None
+            return _handle_existing(db, existing, context, payload_hash)
+        request = models.McpWriteRequest(
+            operation=operation,
+            idempotency_key=context.idempotency_key,
+            logical_target=context.logical_target,
+            payload_hash=payload_hash,
+            request_id=context.request_id,
+            approval_id=approval.approval_id,
+            operator_id=approval.operator_id,
+            operator_name=approval.operator_name,
+            client_id=client_id,
+            status=WriteRequestStatus.IN_PROGRESS,
+        )
+        db.add(request)
+        try:
             db.commit()
-            request_id = existing.id
-        else:
-            request = models.McpWriteRequest(
-                operation=operation,
-                idempotency_key=context.idempotency_key,
-                logical_target=context.logical_target,
-                payload_hash=payload_hash,
-                request_id=context.request_id,
-                approval_id=context.approval_id,
-                operator_id=context.operator_id,
-                operator_name=context.operator_name,
-                client_id=access_token.client_id,
-                status="IN_PROGRESS",
-            )
-            db.add(request)
-            try:
-                db.commit()
-            except IntegrityError:
-                db.rollback()
-                return execute_write(operation, context, payload, action)
-            request_id = request.id
+        except IntegrityError:
+            db.rollback()
+            return _acquire_write(operation, context, payload_hash, approval, client_id)
+        return WriteClaim(request_id=request.id)
 
+
+def _external_entity(result: dict[str, Any]) -> tuple[str | None, str | None]:
+    candidates = (
+        ("customer", "customer_id"),
+        ("sample", "sample_id"),
+        ("order", "order_id"),
+        ("commercial_terms", "term_id"),
+        ("business_note", "note_id"),
+    )
+    for entity_type, key in candidates:
+        if result.get(key) is not None:
+            return entity_type, str(result[key])
+    return None, None
+
+
+def _mark_failure(request_id: str, status: WriteRequestStatus, exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        error_code = f"HTTP_{exc.status_code}"
+        error_message = str(exc.detail)
+    else:
+        error_code = type(exc).__name__
+        error_message = "写请求在提交前失败，可安全重试"
+    with SessionLocal() as db:
+        request = db.get(models.McpWriteRequest, request_id)
+        if request is not None:
+            request.status = status
+            request.error_code = error_code
+            request.error_message = error_message
+            db.commit()
+
+
+def _resolve_commit_uncertainty(request_id: str) -> dict[str, Any]:
     try:
         with SessionLocal() as db:
             request = db.get(models.McpWriteRequest, request_id)
-            result = action(db)
-            request.status = "SUCCEEDED"
-            request.result_json = result
-            request.error_code = None
-            request.error_message = None
-            db.commit()
-            return _envelope(request)
-    except Exception as exc:
-        if isinstance(exc, HTTPException):
-            error_code = f"HTTP_{exc.status_code}"
-            error_message = str(exc.detail)
-        else:
-            error_code = type(exc).__name__
-            error_message = "写请求在提交前失败，可在修复输入后安全重试"
-        with SessionLocal() as db:
-            request = db.get(models.McpWriteRequest, request_id)
+            if request is not None and request.status == WriteRequestStatus.SUCCEEDED:
+                return _envelope(request)
             if request is not None:
-                request.status = "FAILED_RETRYABLE"
-                request.error_code = error_code
-                request.error_message = error_message
+                request.status = WriteRequestStatus.RECONCILIATION_REQUIRED
+                request.error_code = "COMMIT_OUTCOME_UNKNOWN"
+                request.error_message = "提交结果不确定，必须先按请求或实体回读"
                 db.commit()
-        raise
+                return _envelope(request)
+    except Exception as exc:
+        raise ToolError("COMMIT_OUTCOME_UNKNOWN: 提交与回读均失败，禁止重放") from exc
+    raise ToolError("COMMIT_OUTCOME_UNKNOWN: 写请求记录丢失，禁止重放")
 
 
-def get_write_request(request_id: str) -> dict[str, Any]:
+def _perform_write(
+    request_id: str,
+    approval: VerifiedApproval,
+    action: WriteAction,
+) -> dict[str, Any]:
     with SessionLocal() as db:
-        request = db.scalar(select(models.McpWriteRequest).where(
-            models.McpWriteRequest.request_id == request_id,
-        ))
+        request = db.get(models.McpWriteRequest, request_id)
+        try:
+            result = action(db, approval)
+        except HTTPException as exc:
+            db.rollback()
+            _mark_failure(request_id, WriteRequestStatus.FAILED, exc)
+            raise
+        except Exception as exc:
+            db.rollback()
+            _mark_failure(request_id, WriteRequestStatus.FAILED_RETRYABLE, exc)
+            raise
+        request.status = WriteRequestStatus.SUCCEEDED
+        request.result_json = result
+        request.external_entity_type, request.external_entity_id = _external_entity(result)
+        request.error_code = None
+        request.error_message = None
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            return _resolve_commit_uncertainty(request_id)
+        return _envelope(request)
+
+
+def execute_write(
+    operation: str,
+    context: McpWriteContext,
+    payload: dict[str, Any],
+    action: WriteAction,
+) -> dict[str, Any]:
+    client_id = _require_writer()
+    approval = verify_approval_grant(context)
+    claim = _acquire_write(
+        operation,
+        context,
+        _payload_hash(payload),
+        approval,
+        client_id,
+    )
+    if claim.response is not None:
+        return claim.response
+    return _perform_write(claim.request_id, approval, action)
+
+
+def get_write_request(
+    request_id: str | None = None,
+    external_entity_type: str | None = None,
+    external_entity_id: str | None = None,
+) -> dict[str, Any]:
+    if not request_id and not (external_entity_type and external_entity_id):
+        raise ToolError("MCP_WRITE_REQUEST_LOOKUP_INVALID: 请提供 request_id 或实体类型与 ID")
+    with SessionLocal() as db:
+        query = select(models.McpWriteRequest)
+        if request_id:
+            query = query.where(models.McpWriteRequest.request_id == request_id)
+        else:
+            query = query.where(
+                models.McpWriteRequest.external_entity_type == external_entity_type,
+                models.McpWriteRequest.external_entity_id == external_entity_id,
+            ).order_by(models.McpWriteRequest.created_at.desc())
+        request = db.scalar(query)
         if request is None:
             raise ToolError("MCP_WRITE_REQUEST_NOT_FOUND: 写请求不存在")
         return {
@@ -168,6 +310,8 @@ def get_write_request(request_id: str) -> dict[str, Any]:
             "client_id": request.client_id,
             "status": request.status,
             "result": request.result_json,
+            "external_entity_type": request.external_entity_type,
+            "external_entity_id": request.external_entity_id,
             "error_code": request.error_code,
             "error_message": request.error_message,
             "created_at": request.created_at.isoformat(),

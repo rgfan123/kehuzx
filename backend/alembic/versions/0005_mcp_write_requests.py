@@ -32,6 +32,8 @@ def upgrade() -> None:
         sa.Column("client_id", sa.String(100), nullable=False),
         sa.Column("status", sa.String(40), nullable=False),
         sa.Column("result_json", sa.JSON(), nullable=True),
+        sa.Column("external_entity_type", sa.String(40), nullable=True),
+        sa.Column("external_entity_id", sa.String(128), nullable=True),
         sa.Column("error_code", sa.String(100), nullable=True),
         sa.Column("error_message", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
@@ -49,6 +51,16 @@ def upgrade() -> None:
     op.create_index("ix_mcp_write_requests_approval_id", "mcp_write_requests", ["approval_id"])
     op.create_index("ix_mcp_write_requests_operator_id", "mcp_write_requests", ["operator_id"])
     op.create_index("ix_mcp_write_requests_status", "mcp_write_requests", ["status"])
+    op.create_index(
+        "ix_mcp_write_requests_external_entity_type",
+        "mcp_write_requests",
+        ["external_entity_type"],
+    )
+    op.create_index(
+        "ix_mcp_write_requests_external_entity_id",
+        "mcp_write_requests",
+        ["external_entity_id"],
+    )
     op.create_index("ix_mcp_write_requests_created_at", "mcp_write_requests", ["created_at"])
 
 

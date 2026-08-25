@@ -1,8 +1,10 @@
 import json
+import time
 from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from jose import jwt
 from pydantic import ValidationError
 from sqlalchemy import select
 
@@ -141,13 +143,24 @@ def _call_tool(client: TestClient, token: str, name: str, arguments: dict):
 
 
 def _write_context(step: str, logical_target: str) -> dict:
+    approval_grant = jwt.encode(
+        {
+            "iss": "zimu",
+            "aud": "kehuzx-mcp",
+            "exp": int(time.time()) + 300,
+            "approval_id": "approval-100",
+            "operator_id": "operator-7",
+            "operator_name": "张经理",
+            "logical_target": logical_target,
+        },
+        "test-approval-signing-key-32-bytes",
+        algorithm="HS256",
+    )
     return {
         "idempotency_key": f"journey-100-{step}",
         "request_id": f"request-100-{step}",
-        "approval_id": "approval-100",
-        "operator_id": "operator-7",
-        "operator_name": "张经理",
         "logical_target": logical_target,
+        "approval_grant": approval_grant,
     }
 
 
@@ -203,15 +216,11 @@ def test_read_service_cannot_call_hidden_write_tool(mcp_client):
 
 
 def test_create_customer_replay_returns_first_persisted_result(mcp_client):
+    write_context = _write_context("followup-42", "customer:followup-42")
+    write_context["idempotency_key"] = "followup-42-customer"
+    write_context["request_id"] = "zimu-request-42"
     arguments = {
-        "write_context": {
-            "idempotency_key": "followup-42-customer",
-            "request_id": "zimu-request-42",
-            "approval_id": "approval-42",
-            "operator_id": "operator-7",
-            "operator_name": "张经理",
-            "logical_target": "customer:followup-42",
-        },
+        "write_context": write_context,
         "customer_name": "幂等客户",
         "source": "Zimu Business Follow-up",
     }
@@ -229,14 +238,9 @@ def test_create_customer_replay_returns_first_persisted_result(mcp_client):
 
 
 def test_create_customer_rejects_idempotency_key_payload_conflict(mcp_client):
-    context = {
-        "idempotency_key": "followup-43-customer",
-        "request_id": "zimu-request-43",
-        "approval_id": "approval-43",
-        "operator_id": "operator-7",
-        "operator_name": "张经理",
-        "logical_target": "customer:followup-43",
-    }
+    context = _write_context("followup-43", "customer:followup-43")
+    context["idempotency_key"] = "followup-43-customer"
+    context["request_id"] = "zimu-request-43"
     first = _call_tool(
         mcp_client,
         "test-write-token",
@@ -507,8 +511,20 @@ def test_writer_can_read_back_attributed_request_result(mcp_client):
     assert payload["payload_hash"]
     assert payload["result"]["customer_id"] == created["customer_id"]
 
+    entity_readback = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "get_mcp_write_request",
+        {
+            "external_entity_type": "customer",
+            "external_entity_id": created["customer_id"],
+        },
+    )
+    entity_payload = json.loads(entity_readback["content"][0]["text"])
+    assert entity_payload["request_id"] == write_context["request_id"]
 
-def test_write_before_commit_failure_is_recorded_and_safely_retryable(mcp_client):
+
+def test_business_rejection_is_failed_and_requires_a_new_authorized_request(mcp_client):
     customer = _successful_write(
         mcp_client,
         "create_customer",
@@ -549,7 +565,7 @@ def test_write_before_commit_failure_is_recorded_and_safely_retryable(mcp_client
         {"request_id": confirm_context["request_id"]},
     )
     failed_request = json.loads(readback["content"][0]["text"])
-    assert failed_request["status"] == "FAILED_RETRYABLE"
+    assert failed_request["status"] == "FAILED"
 
     _successful_write(
         mcp_client,
@@ -566,16 +582,28 @@ def test_write_before_commit_failure_is_recorded_and_safely_retryable(mcp_client
             }],
         },
     )
-    retried = _call_tool(
+    rejected_replay = _call_tool(
         mcp_client,
         "test-write-token",
         "confirm_order",
         confirm_arguments,
     )
+    assert rejected_replay["isError"] is False
+    rejected_payload = json.loads(rejected_replay["content"][0]["text"])
+    assert rejected_payload["status"] == "FAILED"
 
-    assert retried["isError"] is False
-    retried_payload = json.loads(retried["content"][0]["text"])
-    assert retried_payload["status"] == "SUCCEEDED"
+    retried = _successful_write(
+        mcp_client,
+        "confirm_order",
+        {
+            "write_context": _write_context(
+                "retry-confirm-after-fix", f"formal:{formal['order_id']}"
+            ),
+            "order_type": "formal",
+            "order_id": formal["order_id"],
+        },
+    )
+    assert retried["is_submitted"] is True
 
 
 def test_request_id_cannot_be_reused_for_another_write(mcp_client):
@@ -630,6 +658,7 @@ def test_production_configuration_rejects_repository_default_secrets():
             secret_key="khzx-dev-secret-change-in-production-2026",
             mcp_read_token="r" * 32,
             mcp_write_token="w" * 32,
+            mcp_approval_signing_key="a" * 32,
         )
 
 
@@ -660,3 +689,77 @@ def test_stale_in_progress_write_requires_reconciliation_before_replay(mcp_clien
     payload = json.loads(replay["content"][0]["text"])
     assert payload["status"] == "RECONCILIATION_REQUIRED"
     assert payload["result"] is None
+
+
+def test_forged_approval_grant_cannot_attribute_a_write(mcp_client):
+    context = _write_context("forged-approval", "customer:forged-approval")
+    context["approval_grant"] = jwt.encode(
+        {
+            "iss": "zimu",
+            "aud": "kehuzx-mcp",
+            "exp": int(time.time()) + 300,
+            "approval_id": "forged-approval",
+            "operator_id": "forged-operator",
+            "operator_name": "冒充审批人",
+            "logical_target": "customer:forged-approval",
+        },
+        "wrong-signing-key-that-is-not-trusted",
+        algorithm="HS256",
+    )
+
+    result = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "create_customer",
+        {"write_context": context, "customer_name": "不应创建"},
+    )
+
+    assert result["isError"] is True
+    assert "APPROVAL_GRANT_INVALID" in result["content"][0]["text"]
+
+
+def test_write_tools_reject_missing_business_entity_references(mcp_client):
+    cases = [
+        (
+            "update_sample",
+            {
+                "write_context": _write_context("missing-sample", "sample:missing"),
+                "sample_id": "missing-sample",
+                "test_result": "不会落库",
+            },
+        ),
+        (
+            "append_business_note",
+            {
+                "write_context": _write_context("missing-note", "formal:missing"),
+                "entity_type": "formal",
+                "entity_id": "missing-formal",
+                "content": "不会形成孤儿备注",
+            },
+        ),
+        (
+            "update_commercial_terms",
+            {
+                "write_context": _write_context("missing-terms", "formal:missing"),
+                "order_type": "formal",
+                "order_id": "missing-formal",
+                "payment_terms": "不会形成孤儿商务条件",
+            },
+        ),
+        (
+            "link_business_entities",
+            {
+                "write_context": _write_context("missing-link", "formal:missing"),
+                "source_type": "sample",
+                "source_id": "missing-sample",
+                "target_type": "formal",
+                "target_id": "missing-formal",
+                "relation_type": "converted_to",
+            },
+        ),
+    ]
+
+    for tool_name, arguments in cases:
+        result = _call_tool(mcp_client, "test-write-token", tool_name, arguments)
+        assert result["isError"] is True, tool_name
+        assert "ENTITY_REFERENCE_INVALID" in result["content"][0]["text"], tool_name
