@@ -862,10 +862,11 @@ def _create_order(order_type, payload, db, operator):
     return order_to_dict(order)
 
 
-def _get_order(order_type, order_id, db):
+def _get_order(order_type, order_id, db, *, for_update=False):
     model = _order_model(order_type)
-    order = db.scalar(select(model).options(joinedload(model.customer)).where(
-        model.id == order_id, active(model)))
+    query = select(model).where(model.id == order_id, active(model))
+    query = query.with_for_update() if for_update else query.options(joinedload(model.customer))
+    order = db.scalar(query)
     if not order:
         raise HTTPException(404, "订单不存在")
     return order
@@ -912,13 +913,14 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         if order.is_submitted:
             raise HTTPException(409, "已提交订单不能按草稿编辑")
         old_data = {"name": order.name, "customer_id": order.customer_id,
                     "delivery_date": str(order.delivery_date) if order.delivery_date else None,
                     "settlement_amount": str(order.settlement_amount) if order.settlement_amount else None}
         update_order_from_payload(db, order, payload, order_type)
+        order.version += 1
         db.flush()
         new_data = {"name": order.name, "customer_id": order.customer_id,
                     "delivery_date": str(order.delivery_date) if order.delivery_date else None,
@@ -935,7 +937,7 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         save_log(db, "order", order.id, order.name, "delete",
                  get_operator_name(user), order.code,
                  {"name": order.name, "code": order.code})
@@ -948,7 +950,7 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         if order.is_submitted:
             raise HTTPException(409, "订单已提交")
         validate_submit(order)

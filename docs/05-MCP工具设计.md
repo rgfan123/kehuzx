@@ -60,7 +60,8 @@ claims 全部存在，并验证 `iss=zimu`、`aud=kehuzx-mcp` 与 `exp`：
 | `logical_target` | `customer:<id>` / `sample:<id>` / `formal:<id>` 等目标 |
 | `operation` | 精确 MCP 写工具名 |
 | `payload_hash` | 下述规范化 payload 的 SHA-256 小写十六进制 |
-| `draft_version` | 被审批草稿版本；`confirm_order` 必须等于锁定后的当前订单版本 |
+| `draft_version` | Zimu 被审批的 Business Follow-up Draft 版本，独立持久化 |
+| `target_version` | 可选的 Kehuzx 目标版本；草稿更新/确认时必须等于锁定后的当前订单版本 |
 | `request_id` / `idempotency_key` | 与 `write_context` 完全一致，重放不得换 request ID |
 
 payload 只包含工具业务参数，不含 `write_context`。规范化递归删除 JSON `null`，保留空数组
@@ -75,7 +76,12 @@ sha256:    d86a321b08a5bb67e4eb6807869889471554ae8962c9ca473de2f76bd21bd597
 ```
 
 同一 `operation + idempotency_key` 的合法重放必须沿用首次 `request_id`、Approval、操作人和
-服务身份。订单确认不是“已提交即成功”：版本漂移或已由另一请求提交都会拒绝并要求重新审批。
+服务身份。Zimu 草稿版本与 Kehuzx 订单版本属于两个独立命名空间，禁止混用。订单确认不是
+“已提交即成功”：版本漂移或已由另一请求提交都会拒绝并要求重新审批。
+
+服务 token 或 Approval 验签密钥轮换后必须重启 MCP 服务，使新 verifier 生效；部署验收需先用
+旧 token 请求 `/mcp` 并确认 401，再用新 token 完成 initialize/tools-list 只读探针。轮换不能
+只修改环境文件而继续复用旧进程。
 
 ## 2. 工具清单
 

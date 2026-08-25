@@ -96,6 +96,12 @@ def _canonical_business_entity_type(entity_type: str) -> str:
     return normalized
 
 
+def _strict_order_type(order_type: str | None) -> str:
+    if order_type not in {"sample", "formal"}:
+        raise ToolError("ORDER_TYPE_INVALID: order_type 只接受 sample 或 formal")
+    return order_type
+
+
 class ScopedFastMCP(FastMCP):
     """Keep write tools outside the Agent-facing MCP interface."""
 
@@ -847,6 +853,7 @@ def create_order_draft(
 ) -> dict:
     """创建订单草稿（未提交）。order_type 为 sample/formal。items 每项支持 sku/product_name/规格/数量/单价等字段（如 cut_length、quantity_per_unit、unit_price）。"""
     _require_write()
+    order_type = _strict_order_type(order_type)
     payload = {
         "order_type": order_type,
         "name": name,
@@ -901,6 +908,7 @@ def update_order_draft(
 ) -> dict:
     """继续补充/修改订单草稿（已提交订单不可改）。仅更新传入的非空字段。"""
     _require_write()
+    order_type = _strict_order_type(order_type)
     payload = {
         "order_type": order_type,
         "order_id": order_id,
@@ -920,7 +928,7 @@ def update_order_draft(
             "name": name, "customer_id": customer_id, "delivery_date": delivery_date,
             "delivery_address": delivery_address, "settlement_period": settlement_period,
             "settlement_method": settlement_method, "notes": notes, "items": items,
-        })
+        }, expected_version=approval.target_version or 0)
         return {
             "order_id": order.id,
             "order_no": order.code,
@@ -945,6 +953,7 @@ def update_order_draft(
 def confirm_order(write_context: McpWriteContext, order_type: str, order_id: str) -> dict:
     """将订单草稿正式确认（提交）。幂等：已提交直接返回当前状态。注意：本工具只执行确认动作，不判断是否该确认。"""
     _require_write()
+    order_type = _strict_order_type(order_type)
     payload = {"order_type": order_type, "order_id": order_id}
 
     def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
@@ -953,7 +962,7 @@ def confirm_order(write_context: McpWriteContext, order_type: str, order_id: str
             order_type,
             order_id,
             approval.operator_name,
-            approval.draft_version,
+            approval.target_version or 0,
         )
         return {"order_id": order.id, "order_no": order.code,
                 "type": order_type, "status": order.workflow_status,
@@ -1150,6 +1159,8 @@ def update_commercial_terms(
 ) -> dict:
     """写入/更新商务条件（账期/对账日/付款日/信用天数/开票要求/MOQ/报价/目标价）。customer_id 或 order_id 至少一个。"""
     _require_write()
+    if order_id:
+        order_type = _strict_order_type(order_type)
     payload = {
         "customer_id": customer_id,
         "order_type": order_type,

@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from jose import jwt
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session as SqlAlchemySession
 
 from app import mcp_server as mcp_server_module
@@ -170,6 +170,7 @@ def _sign_write_arguments(name: str, arguments: dict) -> dict:
     if name == "create_order_draft" and "items" not in payload:
         payload["items"] = []
     draft_version = context.pop("_approval_draft_version", 1)
+    target_version = context.pop("_approval_target_version", None)
     canonical = json.dumps(
         payload,
         ensure_ascii=False,
@@ -188,6 +189,7 @@ def _sign_write_arguments(name: str, arguments: dict) -> dict:
             "operation": name,
             "payload_hash": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
             "draft_version": draft_version,
+            "target_version": target_version,
             "request_id": context["request_id"],
             "idempotency_key": context["idempotency_key"],
         },
@@ -197,13 +199,19 @@ def _sign_write_arguments(name: str, arguments: dict) -> dict:
     return arguments
 
 
-def _write_context(step: str, logical_target: str, draft_version: int = 1) -> dict:
+def _write_context(
+    step: str,
+    logical_target: str,
+    target_version: int | None = None,
+    draft_version: int = 1,
+) -> dict:
     return {
         "idempotency_key": f"journey-100-{step}",
         "request_id": f"request-100-{step}",
         "logical_target": logical_target,
         "approval_grant": "AUTO_APPROVAL_GRANT_PLACEHOLDER_123456",
         "_approval_draft_version": draft_version,
+        "_approval_target_version": target_version,
     }
 
 
@@ -349,7 +357,9 @@ def test_approval_distinguishes_omitted_items_from_clear_all_items(mcp_client):
     arguments = _sign_write_arguments(
         "update_order_draft",
         {
-            "write_context": _write_context("items-binding-update", f"formal:{order['order_id']}"),
+            "write_context": _write_context(
+                "items-binding-update", f"formal:{order['order_id']}", order["version"]
+            ),
             "order_type": "formal",
             "order_id": order["order_id"],
             "notes": "只改备注",
@@ -447,7 +457,9 @@ def test_full_write_journey_is_attributed_and_idempotent(mcp_client):
         mcp_client,
         "update_order_draft",
         {
-            "write_context": _write_context("formal-update", f"formal:{formal['order_id']}"),
+            "write_context": _write_context(
+                "formal-update", f"formal:{formal['order_id']}", formal["version"]
+            ),
             "order_type": "formal",
             "order_id": formal["order_id"],
             "notes": "来源于已确认跟进",
@@ -569,7 +581,9 @@ def test_formal_order_status_cannot_skip_workflow_steps(mcp_client):
         mcp_client,
         "confirm_order",
         {
-            "write_context": _write_context("jump-confirm", f"formal:{formal['order_id']}"),
+            "write_context": _write_context(
+                "jump-confirm", f"formal:{formal['order_id']}", formal["version"]
+            ),
             "order_type": "formal",
             "order_id": formal["order_id"],
         },
@@ -656,7 +670,9 @@ def test_business_rejection_is_failed_and_requires_a_new_authorized_request(mcp_
             "customer_id": customer["customer_id"],
         },
     )
-    confirm_context = _write_context("retry-confirm", f"formal:{formal['order_id']}")
+    confirm_context = _write_context(
+        "retry-confirm", f"formal:{formal['order_id']}", formal["version"]
+    )
     confirm_arguments = {
         "write_context": confirm_context,
         "order_type": "formal",
@@ -680,6 +696,16 @@ def test_business_rejection_is_failed_and_requires_a_new_authorized_request(mcp_
     failed_request = json.loads(readback["content"][0]["text"])
     assert failed_request["status"] == "FAILED"
 
+    entity_readback = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "get_mcp_write_request",
+        {"external_entity_type": "formal", "external_entity_id": formal["order_id"]},
+    )
+    failed_by_entity = json.loads(entity_readback["content"][0]["text"])
+    assert failed_by_entity["request_id"] == confirm_context["request_id"]
+    assert failed_by_entity["status"] == "FAILED"
+
     draft_readback = _call_tool(
         mcp_client,
         "test-write-token",
@@ -694,7 +720,9 @@ def test_business_rejection_is_failed_and_requires_a_new_authorized_request(mcp_
         mcp_client,
         "update_order_draft",
         {
-            "write_context": _write_context("retry-complete", f"formal:{formal['order_id']}"),
+            "write_context": _write_context(
+                "retry-complete", f"formal:{formal['order_id']}", formal["version"]
+            ),
             "order_type": "formal",
             "order_id": formal["order_id"],
             "delivery_date": "2026-09-22",
@@ -798,6 +826,31 @@ def test_order_write_rejects_missing_customer_reference(mcp_client):
     assert "ENTITY_REFERENCE_INVALID" in result["content"][0]["text"]
 
 
+def test_malformed_business_values_are_permanent_payload_rejections(mcp_client):
+    context = _write_context("invalid-date", "formal:invalid-date")
+    result = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "create_order_draft",
+        {
+            "write_context": context,
+            "order_type": "formal",
+            "name": "日期无效订单",
+            "delivery_date": "not-a-date",
+        },
+    )
+
+    assert result["isError"] is True
+    assert "PAYLOAD_INVALID" in result["content"][0]["text"]
+    readback = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "get_mcp_write_request",
+        {"request_id": context["request_id"]},
+    )
+    assert json.loads(readback["content"][0]["text"])["status"] == "FAILED"
+
+
 def test_production_configuration_rejects_repository_default_secrets():
     with pytest.raises(ValidationError, match="production secrets"):
         Settings(
@@ -881,6 +934,33 @@ def test_retryable_technical_failure_can_replay_the_same_authorized_request(
     assert replay_payload["result"]["name"] == "技术故障重试客户"
 
 
+def test_failure_recovery_exception_is_sanitized_and_left_for_reconciliation(
+    mcp_client, monkeypatch
+):
+    def fail_action(*args, **kwargs):
+        raise RuntimeError("action password=action-secret")
+
+    def fail_recovery(*args, **kwargs):
+        raise RuntimeError("recovery password=recovery-secret")
+
+    monkeypatch.setattr(mcp_server_module, "create_customer_service", fail_action)
+    monkeypatch.setattr("app.mcp_write._mark_failure", fail_recovery)
+    context = _write_context("recovery-failure", "customer:recovery-failure")
+
+    result = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "create_customer",
+        {"write_context": context, "customer_name": "恢复失败客户"},
+    )
+
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert "WRITE_RECOVERY_UNCERTAIN" in text
+    assert "action-secret" not in text
+    assert "recovery-secret" not in text
+
+
 def test_commit_ack_loss_reads_back_committed_success(mcp_client, monkeypatch):
     real_commit = SqlAlchemySession.commit
     injected = False
@@ -932,7 +1012,7 @@ def test_definite_commit_constraint_rejection_is_failed_not_reconciliation(mcp_c
         )
         if committing_success and not injected:
             injected = True
-            raise IntegrityError(
+            raise DataError(
                 "INSERT INTO secret_table(password)",
                 {"password": "must-not-leak"},
                 Exception("constraint rejected"),
@@ -1117,7 +1197,9 @@ def test_confirm_order_requires_the_approved_draft_version(mcp_client):
         mcp_client,
         "update_order_draft",
         {
-            "write_context": _write_context("version-update", f"formal:{order['order_id']}"),
+            "write_context": _write_context(
+                "version-update", f"formal:{order['order_id']}", order["version"]
+            ),
             "order_type": "formal",
             "order_id": order["order_id"],
             "notes": "审批后发生变化",
@@ -1144,7 +1226,10 @@ def test_confirm_order_requires_the_approved_draft_version(mcp_client):
         "confirm_order",
         {
             "write_context": _write_context(
-                "version-current-confirm", f"formal:{order['order_id']}", updated["version"]
+                "version-current-confirm",
+                f"formal:{order['order_id']}",
+                updated["version"],
+                draft_version=7,
             ),
             "order_type": "formal",
             "order_id": order["order_id"],
@@ -1166,6 +1251,71 @@ def test_confirm_order_requires_the_approved_draft_version(mcp_client):
     )
     assert already_submitted["isError"] is True
     assert "ORDER_ALREADY_SUBMITTED" in already_submitted["content"][0]["text"]
+
+    confirmed_readback = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "get_mcp_write_request",
+        {"request_id": "request-100-version-current-confirm"},
+    )
+    approval_versions = json.loads(confirmed_readback["content"][0]["text"])
+    assert approval_versions["approval_draft_version"] == 7
+    assert approval_versions["expected_target_version"] == updated["version"]
+
+
+def test_rest_draft_edit_invalidates_an_older_mcp_confirmation_grant(mcp_client, client):
+    customer = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("rest-fence-customer", "customer:rest-fence"),
+            "customer_name": "REST 版本围栏客户",
+        },
+    )
+    order = _successful_write(
+        mcp_client,
+        "create_order_draft",
+        {
+            "write_context": _write_context("rest-fence-order", "formal:rest-fence"),
+            "order_type": "formal",
+            "name": "REST 版本围栏订单",
+            "customer_id": customer["customer_id"],
+            "delivery_date": "2026-10-02",
+            "items": [{"product_name": "牛肉", "quantity_per_unit": 1, "unit_count": 1}],
+        },
+    )
+
+    edited = client.put(
+        f"/api/formal-orders/{order['order_id']}",
+        json={
+            "name": "REST 已修改订单",
+            "customer_id": customer["customer_id"],
+            "delivery_date": "2026-10-02",
+            "notes": "此修改必须推进 Kehuzx order.version",
+            "items": [{"product_name": "牛肉", "quantity_per_unit": 1, "unit_count": 1}],
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["version"] == order["version"] + 1
+
+    stale = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "confirm_order",
+        {
+            "write_context": _write_context(
+                "rest-fence-confirm",
+                f"formal:{order['order_id']}",
+                order["version"],
+                draft_version=9,
+            ),
+            "order_type": "formal",
+            "order_id": order["order_id"],
+        },
+    )
+
+    assert stale["isError"] is True
+    assert "ORDER_VERSION_CONFLICT" in stale["content"][0]["text"]
 
 
 def test_suspended_order_cannot_advance_through_generic_status_tool(mcp_client):

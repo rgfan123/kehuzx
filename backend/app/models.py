@@ -90,6 +90,8 @@ class McpWriteRequest(Base):
     payload_hash: Mapped[str] = mapped_column(String(64))
     request_id: Mapped[str] = mapped_column(String(128), index=True)
     approval_id: Mapped[str] = mapped_column(String(128), index=True)
+    approval_draft_version: Mapped[int] = mapped_column(Integer)
+    expected_target_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     operator_id: Mapped[str] = mapped_column(String(128), index=True)
     operator_name: Mapped[str] = mapped_column(String(100))
     client_id: Mapped[str] = mapped_column(String(100))

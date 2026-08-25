@@ -11,7 +11,7 @@ from jose import JWTError, jwt
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -35,6 +35,7 @@ class VerifiedApproval(BaseModel):
     operation: str
     payload_hash: str
     draft_version: int = Field(ge=1)
+    target_version: int | None = Field(default=None, ge=1)
     request_id: str
     idempotency_key: str
     exp: int
@@ -160,11 +161,24 @@ def _handle_existing(
             request.error_message = "写请求可能已提交，必须先按请求或实体回读"
             db.commit()
         return WriteClaim(response=_envelope(request))
-    request.status = WriteRequestStatus.IN_PROGRESS
-    request.error_code = None
-    request.error_message = None
+    claimed = db.scalar(
+        update(models.McpWriteRequest)
+        .where(
+            models.McpWriteRequest.id == request.id,
+            models.McpWriteRequest.status == WriteRequestStatus.FAILED_RETRYABLE,
+        )
+        .values(
+            status=WriteRequestStatus.IN_PROGRESS,
+            error_code=None,
+            error_message=None,
+        )
+        .returning(models.McpWriteRequest.id)
+    )
+    if claimed is None:
+        db.rollback()
+        return WriteClaim(response=_envelope(db.get(models.McpWriteRequest, request.id)))
     db.commit()
-    return WriteClaim(request_id=request.id)
+    return WriteClaim(request_id=claimed)
 
 
 def _validate_existing_identity(
@@ -175,6 +189,8 @@ def _validate_existing_identity(
     if (
         request.request_id != approval.request_id
         or request.approval_id != approval.approval_id
+        or request.approval_draft_version != approval.draft_version
+        or request.expected_target_version != approval.target_version
         or request.operator_id != approval.operator_id
         or request.operator_name != approval.operator_name
         or request.client_id != client_id
@@ -188,6 +204,7 @@ def _acquire_write(
     payload_hash: str,
     approval: VerifiedApproval,
     client_id: str,
+    external_entity: tuple[str, str] | None,
 ) -> WriteClaim:
     with SessionLocal() as db:
         owner = db.scalar(
@@ -215,17 +232,28 @@ def _acquire_write(
             payload_hash=payload_hash,
             request_id=context.request_id,
             approval_id=approval.approval_id,
+            approval_draft_version=approval.draft_version,
+            expected_target_version=approval.target_version,
             operator_id=approval.operator_id,
             operator_name=approval.operator_name,
             client_id=client_id,
             status=WriteRequestStatus.IN_PROGRESS,
+            external_entity_type=external_entity[0] if external_entity else None,
+            external_entity_id=external_entity[1] if external_entity else None,
         )
         db.add(request)
         try:
             db.commit()
         except IntegrityError:
             db.rollback()
-            return _acquire_write(operation, context, payload_hash, approval, client_id)
+            return _acquire_write(
+                operation,
+                context,
+                payload_hash,
+                approval,
+                client_id,
+                external_entity,
+            )
         return WriteClaim(request_id=request.id)
 
 
@@ -260,12 +288,36 @@ def _mark_failure(request_id: str, status: WriteRequestStatus, exc: Exception) -
         error_code = type(exc).__name__
         error_message = "写请求在提交前失败，可安全重试"
     with SessionLocal() as db:
-        request = db.get(models.McpWriteRequest, request_id)
-        if request is not None:
-            request.status = status
-            request.error_code = error_code
-            request.error_message = error_message
-            db.commit()
+        db.execute(
+            update(models.McpWriteRequest)
+            .where(
+                models.McpWriteRequest.id == request_id,
+                models.McpWriteRequest.status == WriteRequestStatus.IN_PROGRESS,
+            )
+            .values(
+                status=status,
+                error_code=error_code,
+                error_message=error_message,
+            )
+        )
+        db.commit()
+
+
+def _recover_failure(
+    db: Session,
+    request_id: str,
+    status: WriteRequestStatus,
+    exc: Exception,
+) -> bool:
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    try:
+        _mark_failure(request_id, status, exc)
+        return True
+    except Exception:
+        return False
 
 
 def _resolve_commit_uncertainty(request_id: str) -> dict[str, Any]:
@@ -296,12 +348,16 @@ def _perform_write(
         try:
             result = action(db, approval)
         except HTTPException as exc:
-            db.rollback()
-            _mark_failure(request_id, WriteRequestStatus.FAILED, exc)
+            if not _recover_failure(db, request_id, WriteRequestStatus.FAILED, exc):
+                raise ToolError(
+                    f"WRITE_RECOVERY_UNCERTAIN: 按 request_id={approval.request_id} 对账"
+                ) from exc
             raise
         except Exception as exc:
-            db.rollback()
-            _mark_failure(request_id, WriteRequestStatus.FAILED_RETRYABLE, exc)
+            if not _recover_failure(db, request_id, WriteRequestStatus.FAILED_RETRYABLE, exc):
+                raise ToolError(
+                    f"WRITE_RECOVERY_UNCERTAIN: 按 request_id={approval.request_id} 对账"
+                ) from exc
             raise ToolError(
                 f"WRITE_FAILED_RETRYABLE: 技术故障，可按 request_id={approval.request_id} 重试"
             ) from exc
@@ -314,16 +370,19 @@ def _perform_write(
         request.error_message = None
         try:
             db.commit()
-        except (IntegrityError, DataError) as exc:
-            db.rollback()
-            _mark_failure(
-                request_id,
-                WriteRequestStatus.FAILED,
-                HTTPException(422, "DATABASE_WRITE_REJECTED: 数据库明确拒绝写入"),
-            )
+        except IntegrityError as exc:
+            rejection = HTTPException(409, "DATABASE_CONFLICT_RETRYABLE: 数据库冲突已明确回滚")
+            _recover_failure(db, request_id, WriteRequestStatus.FAILED_RETRYABLE, rejection)
+            raise ToolError("DATABASE_CONFLICT_RETRYABLE: 数据库冲突已明确回滚") from exc
+        except DataError as exc:
+            rejection = HTTPException(422, "DATABASE_WRITE_REJECTED: 数据库明确拒绝写入")
+            _recover_failure(db, request_id, WriteRequestStatus.FAILED, rejection)
             raise ToolError("DATABASE_WRITE_REJECTED: 数据库明确拒绝写入") from exc
         except Exception:
-            db.rollback()
+            try:
+                db.rollback()
+            except Exception:
+                pass
             return _resolve_commit_uncertainty(request_id)
         return _envelope(request)
 
@@ -340,6 +399,8 @@ def execute_write(
     client_id = _require_writer()
     payload_hash = _payload_hash(payload)
     approval = verify_approval_grant(context, operation, payload_hash)
+    if operation in {"update_order_draft", "confirm_order"} and approval.target_version is None:
+        raise ToolError("APPROVAL_GRANT_INVALID: 订单写入必须绑定 target_version")
     if expected_target is not None and context.logical_target != expected_target:
         raise ToolError("APPROVAL_GRANT_INVALID: logical target 与工具参数不一致")
     if target_prefix is not None and not context.logical_target.startswith(target_prefix):
@@ -350,6 +411,7 @@ def execute_write(
         payload_hash,
         approval,
         client_id,
+        tuple(expected_target.split(":", 1)) if expected_target else None,
     )
     if claim.response is not None:
         return claim.response
@@ -382,6 +444,8 @@ def get_write_request(
             "payload_hash": request.payload_hash,
             "request_id": request.request_id,
             "approval_id": request.approval_id,
+            "approval_draft_version": request.approval_draft_version,
+            "expected_target_version": request.expected_target_version,
             "operator_id": request.operator_id,
             "operator_name": request.operator_name,
             "client_id": request.client_id,

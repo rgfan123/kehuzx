@@ -27,6 +27,8 @@ def upgrade() -> None:
         sa.Column("payload_hash", sa.String(64), nullable=False),
         sa.Column("request_id", sa.String(128), nullable=False),
         sa.Column("approval_id", sa.String(128), nullable=False),
+        sa.Column("approval_draft_version", sa.Integer(), nullable=False),
+        sa.Column("expected_target_version", sa.Integer(), nullable=True),
         sa.Column("operator_id", sa.String(128), nullable=False),
         sa.Column("operator_name", sa.String(100), nullable=False),
         sa.Column("client_id", sa.String(100), nullable=False),

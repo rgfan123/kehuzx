@@ -1,6 +1,6 @@
 import json
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import HTTPException
@@ -404,7 +404,8 @@ def order_to_dict(order: Any) -> dict[str, Any]:
         "settlement_period": order.settlement_period, "settlement_method": order.settlement_method,
         "settlement_amount": order.settlement_amount, "notes": order.notes,
         "is_suspended": order.is_suspended, "suspended_reason": order.suspended_reason,
-        "created_at": order.created_at, "updated_at": order.updated_at, "items": items,
+        "version": order.version, "created_at": order.created_at,
+        "updated_at": order.updated_at, "items": items,
     }
 
 
@@ -433,7 +434,10 @@ ORDER_HEADER_FIELDS = [
 def _to_decimal(v: Any) -> Decimal | None:
     if v is None or v == "":
         return None
-    return Decimal(str(v))
+    try:
+        return Decimal(str(v))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise HTTPException(422, "PAYLOAD_INVALID: 数值格式无效") from exc
 
 
 def _to_date(v: Any) -> date | None:
@@ -441,7 +445,10 @@ def _to_date(v: Any) -> date | None:
         return None
     if isinstance(v, date):
         return v
-    return date.fromisoformat(str(v))
+    try:
+        return date.fromisoformat(str(v))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, "PAYLOAD_INVALID: 日期格式无效") from exc
 
 
 def _to_datetime(v: Any) -> datetime | None:
@@ -496,7 +503,10 @@ def _apply_item_fields(item: Any, data: dict) -> None:
     if data.get("notes") is not None:
         item.notes = data["notes"]
     quantity_per_unit = _to_decimal(data.get("quantity_per_unit"))
-    unit_count = int(data["unit_count"]) if data.get("unit_count") is not None else None
+    try:
+        unit_count = int(data["unit_count"]) if data.get("unit_count") is not None else None
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, "PAYLOAD_INVALID: 件数格式无效") from exc
     total_quantity = _to_decimal(data.get("total_quantity"))
     item.quantity_per_unit = quantity_per_unit
     item.unit_count = unit_count
@@ -577,12 +587,24 @@ def create_order_draft_service(db: Session, order_type: str, operator: str, data
     return order
 
 
-def update_order_draft_service(db: Session, order_type: str, order_id: str, operator: str, patch: dict) -> Any:
+def update_order_draft_service(
+    db: Session,
+    order_type: str,
+    order_id: str,
+    operator: str,
+    patch: dict,
+    expected_version: int,
+) -> Any:
     """更新订单草稿。已提交订单拒绝按草稿编辑。"""
     order_type = require_order_type(order_type)
-    order = _get_order_service(db, order_type, order_id)
+    order = _get_order_service(db, order_type, order_id, for_update=True)
     if order.is_submitted:
         raise HTTPException(409, "已提交订单不能按草稿编辑")
+    if order.version != expected_version:
+        raise HTTPException(
+            409,
+            f"ORDER_VERSION_CONFLICT: 审批目标版本 {expected_version}，当前版本 {order.version}",
+        )
     if patch.get("customer_id") is not None:
         require_customer_reference(db, patch["customer_id"])
     old_data = {"name": order.name, "customer_id": order.customer_id,
