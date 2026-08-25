@@ -259,6 +259,7 @@ def _order_summary(order: Any, order_type: str) -> dict:
         "code": order.code,
         "name": order.name,
         "type": order_type,
+        "customer_id": order.customer_id,
         "customer_name": order.customer.name if order.customer else None,
         "workflow_status": order.workflow_status,
         "workflow_status_label": WORKFLOW_LABELS.get(order.workflow_status, order.workflow_status) if order.workflow_status else None,

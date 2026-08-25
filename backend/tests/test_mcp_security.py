@@ -12,7 +12,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session as SqlAlchemySession
 
-from app import mcp_server as mcp_server_module
 from app import mcp_write as mcp_write_module
 from app import models
 from app.config import Settings
@@ -222,6 +221,26 @@ def _successful_write(client: TestClient, name: str, arguments: dict) -> dict:
     payload = json.loads(result["content"][0]["text"])
     assert payload["status"] == "SUCCEEDED", payload
     return payload["result"]
+
+
+def test_search_orders_exposes_customer_id_for_cross_system_attribution(mcp_client):
+    with SessionLocal() as db:
+        customer = models.Customer(code="C-001", name="华北餐饮")
+        order = models.SampleOrder(code="SO-001", name="样品订单", customer=customer)
+        db.add_all([customer, order])
+        db.commit()
+        customer_id = customer.id
+
+    result = _call_tool(
+        mcp_client,
+        "test-read-token",
+        "search_orders",
+        {"type": "sample", "customer": "C-001"},
+    )
+    assert result["isError"] is False, result
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["items"][0]["customer_id"] == customer_id
+    assert payload["items"][0]["customer_name"] == "华北餐饮"
 
 
 def test_mcp_rejects_unauthenticated_initialize(mcp_client):
