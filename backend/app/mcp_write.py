@@ -12,7 +12,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app import models
@@ -91,11 +91,7 @@ def verify_approval_grant(
 def _payload_hash(payload: dict[str, Any]) -> str:
     def normalize(value: Any) -> Any:
         if isinstance(value, dict):
-            return {
-                key: normalize(item)
-                for key, item in value.items()
-                if item is not None and item != []
-            }
+            return {key: normalize(item) for key, item in value.items() if item is not None}
         if isinstance(value, list):
             return [normalize(item) for item in value]
         if isinstance(value, float) and value.is_integer():
@@ -177,7 +173,8 @@ def _validate_existing_identity(
     client_id: str,
 ) -> None:
     if (
-        request.approval_id != approval.approval_id
+        request.request_id != approval.request_id
+        or request.approval_id != approval.approval_id
         or request.operator_id != approval.operator_id
         or request.operator_name != approval.operator_name
         or request.client_id != client_id
@@ -232,7 +229,12 @@ def _acquire_write(
         return WriteClaim(request_id=request.id)
 
 
-def _external_entity(result: dict[str, Any]) -> tuple[str | None, str | None]:
+def _external_entity(result: dict[str, Any], logical_target: str) -> tuple[str | None, str | None]:
+    target_type, separator, target_id = logical_target.partition(":")
+    if separator and target_id in {
+        str(value) for key, value in result.items() if key.endswith("_id") and value is not None
+    }:
+        return target_type, target_id
     if result.get("entity_type") is not None and result.get("entity_id") is not None:
         return str(result["entity_type"]), str(result["entity_id"])
     if result.get("target_type") is not None and result.get("target_id") is not None:
@@ -240,7 +242,7 @@ def _external_entity(result: dict[str, Any]) -> tuple[str | None, str | None]:
     candidates = (
         ("customer", "customer_id"),
         ("sample", "sample_id"),
-        ("order", "order_id"),
+        (str(result.get("type") or "order"), "order_id"),
         ("commercial_terms", "term_id"),
         ("business_note", "note_id"),
     )
@@ -287,6 +289,7 @@ def _perform_write(
     request_id: str,
     approval: VerifiedApproval,
     action: WriteAction,
+    logical_target: str,
 ) -> dict[str, Any]:
     with SessionLocal() as db:
         request = db.get(models.McpWriteRequest, request_id)
@@ -299,14 +302,26 @@ def _perform_write(
         except Exception as exc:
             db.rollback()
             _mark_failure(request_id, WriteRequestStatus.FAILED_RETRYABLE, exc)
-            raise
+            raise ToolError(
+                f"WRITE_FAILED_RETRYABLE: 技术故障，可按 request_id={approval.request_id} 重试"
+            ) from exc
         request.status = WriteRequestStatus.SUCCEEDED
         request.result_json = result
-        request.external_entity_type, request.external_entity_id = _external_entity(result)
+        request.external_entity_type, request.external_entity_id = _external_entity(
+            result, logical_target
+        )
         request.error_code = None
         request.error_message = None
         try:
             db.commit()
+        except (IntegrityError, DataError) as exc:
+            db.rollback()
+            _mark_failure(
+                request_id,
+                WriteRequestStatus.FAILED,
+                HTTPException(422, "DATABASE_WRITE_REJECTED: 数据库明确拒绝写入"),
+            )
+            raise ToolError("DATABASE_WRITE_REJECTED: 数据库明确拒绝写入") from exc
         except Exception:
             db.rollback()
             return _resolve_commit_uncertainty(request_id)
@@ -338,7 +353,7 @@ def execute_write(
     )
     if claim.response is not None:
         return claim.response
-    return _perform_write(claim.request_id, approval, action)
+    return _perform_write(claim.request_id, approval, action, context.logical_target)
 
 
 def get_write_request(

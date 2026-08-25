@@ -48,6 +48,35 @@ python -m app.mcp_server
 - **精确回读**：`get_mcp_write_request` 支持 request ID 或已落库外部实体类型/ID；
   返回 payload hash、Approval、真实操作人、首次结果和错误状态。
 
+### Approval grant 跨仓契约
+
+Zimu 使用 HS256 与独立的 `MCP_APPROVAL_SIGNING_KEY` 签发短期 JWT。Kehuzx 要求下列
+claims 全部存在，并验证 `iss=zimu`、`aud=kehuzx-mcp` 与 `exp`：
+
+| claim | 语义 |
+|------|------|
+| `approval_id` | Zimu 的不可变 Approval ID |
+| `operator_id` / `operator_name` | 已认证人工主体，不接受模型自报 |
+| `logical_target` | `customer:<id>` / `sample:<id>` / `formal:<id>` 等目标 |
+| `operation` | 精确 MCP 写工具名 |
+| `payload_hash` | 下述规范化 payload 的 SHA-256 小写十六进制 |
+| `draft_version` | 被审批草稿版本；`confirm_order` 必须等于锁定后的当前订单版本 |
+| `request_id` / `idempotency_key` | 与 `write_context` 完全一致，重放不得换 request ID |
+
+payload 只包含工具业务参数，不含 `write_context`。规范化递归删除 JSON `null`，保留空数组
+（`items=[]` 表示清空明细，不能与省略 `items` 混同），把无小数部分的数字统一为整数，随后用
+UTF-8、Unicode 原文、键排序、无空格分隔符 `(',', ':')` 序列化。`create_order_draft`
+省略 `items` 时，工具边界的规范值是 `items=[]`。例如：
+
+```text
+payload:   {"order_id":"abc","order_type":"formal"}
+canonical: {"order_id":"abc","order_type":"formal"}
+sha256:    d86a321b08a5bb67e4eb6807869889471554ae8962c9ca473de2f76bd21bd597
+```
+
+同一 `operation + idempotency_key` 的合法重放必须沿用首次 `request_id`、Approval、操作人和
+服务身份。订单确认不是“已提交即成功”：版本漂移或已由另一请求提交都会拒绝并要求重新审批。
+
 ## 2. 工具清单
 
 ### 工具 1：`get_dashboard`

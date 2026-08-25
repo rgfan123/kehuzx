@@ -452,10 +452,15 @@ def _to_datetime(v: Any) -> datetime | None:
     return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
 
 
-def _get_order_service(db: Session, order_type: str, order_id: str) -> Any:
+def _get_order_service(
+    db: Session, order_type: str, order_id: str, *, for_update: bool = False
+) -> Any:
     order_type = require_order_type(order_type)
     model = models.SampleOrder if order_type == "sample" else models.FormalOrder
-    order = db.scalar(select(model).where(model.id == order_id, model.deleted_at.is_(None)))
+    query = select(model).where(model.id == order_id, model.deleted_at.is_(None))
+    if for_update:
+        query = query.with_for_update()
+    order = db.scalar(query)
     if not order:
         raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 订单不存在或已删除")
     return order
@@ -500,8 +505,21 @@ def _apply_item_fields(item: Any, data: dict) -> None:
         item.total_quantity = quantity_per_unit * unit_count
 
 
-def _build_order_item(order_type: str, data: dict) -> Any:
+def _require_order_item_references(db: Session, data: dict) -> None:
+    supplier_id = data.get("supplier_id")
+    if supplier_id is None:
+        return
+    supplier = db.scalar(select(models.Supplier.id).where(
+        models.Supplier.id == supplier_id,
+        models.Supplier.deleted_at.is_(None),
+    ))
+    if supplier is None:
+        raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 供应商不存在或已删除")
+
+
+def _build_order_item(db: Session, order_type: str, data: dict) -> Any:
     order_type = require_order_type(order_type)
+    _require_order_item_references(db, data)
     item = models.SampleOrderItem() if order_type == "sample" else models.FormalOrderItem()
     _apply_item_fields(item, data)
     return item
@@ -551,7 +569,7 @@ def create_order_draft_service(db: Session, order_type: str, operator: str, data
     order = model(code=business_code(prefix, db))
     _apply_order_header(order, data)
     for item_data in data.get("items") or []:
-        order.items.append(_build_order_item(order_type, item_data))
+        order.items.append(_build_order_item(db, order_type, item_data))
     db.add(order)
     db.flush()
     save_log(db, "order", order.id, order.name, "create", operator, order.code,
@@ -573,19 +591,31 @@ def update_order_draft_service(db: Session, order_type: str, order_id: str, oper
     if "items" in patch and patch["items"] is not None:
         order.items.clear()
         for item_data in patch["items"]:
-            order.items.append(_build_order_item(order_type, item_data))
+            order.items.append(_build_order_item(db, order_type, item_data))
+    order.version += 1
     new_data = {"name": order.name, "customer_id": order.customer_id,
                 "delivery_date": str(order.delivery_date) if order.delivery_date else None}
     save_log(db, "order", order.id, order.name, "update", operator, order.code, old_data, new_data)
     return order
 
 
-def submit_order_service(db: Session, order_type: str, order_id: str, operator: str) -> Any:
-    """确认订单：草稿 → 正式（is_submitted=True + 进入第一流程状态）。幂等。"""
+def submit_order_service(
+    db: Session,
+    order_type: str,
+    order_id: str,
+    operator: str,
+    expected_version: int,
+) -> Any:
+    """确认指定草稿版本；已提交或版本漂移必须重新审批。"""
     order_type = require_order_type(order_type)
-    order = _get_order_service(db, order_type, order_id)
+    order = _get_order_service(db, order_type, order_id, for_update=True)
     if order.is_submitted:
-        return order
+        raise HTTPException(409, "ORDER_ALREADY_SUBMITTED: 订单已由其他确认请求提交")
+    if order.version != expected_version:
+        raise HTTPException(
+            409,
+            f"ORDER_VERSION_CONFLICT: 审批版本 {expected_version}，当前版本 {order.version}",
+        )
     validate_submit(order)
     if not order.settlement_amount or order.settlement_amount == 0:
         order.settlement_amount = calc_settlement_amount(order.items)
@@ -609,6 +639,8 @@ def update_business_status_service(db: Session, entity_type: str, entity_id: str
         order = _get_order_service(db, order_type, entity_id)
         if not order.is_submitted:
             raise HTTPException(409, "草稿订单不能更新流程状态，请先确认")
+        if order.is_suspended:
+            raise HTTPException(409, "已中止订单不能推进流程")
         valid = [s.value for s in workflow_config(order_type)]
         if status not in valid:
             raise HTTPException(409, f"无效状态，允许值：{valid}")
@@ -711,11 +743,14 @@ def link_business_entities_service(db: Session, source_type: str, source_id: str
     t = (target_type or "").lower()
     r = (relation_type or "").lower()
     if s in ("sample", "sample_order") and t in ("formal", "formal_order") and r in ("converted_to", "source"):
-        require_business_entity(db, "sample", source_id)
+        sample = require_business_entity(db, "sample", source_id)
         formal = db.scalar(select(models.FormalOrder).where(
             models.FormalOrder.id == target_id, models.FormalOrder.deleted_at.is_(None)))
         if not formal:
             raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 正式订单不存在或已删除")
+        if sample.customer_id is None or formal.customer_id is None \
+                or sample.customer_id != formal.customer_id:
+            raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 样品与正式订单客户不一致")
         formal.source_sample_order_id = source_id
         save_log(db, "order", formal.id, formal.name, "link", operator, formal.code,
                  None, {"source_sample_order_id": source_id})

@@ -865,7 +865,13 @@ def create_order_draft(
             "delivery_address": delivery_address, "settlement_period": settlement_period,
             "settlement_method": settlement_method, "notes": notes, "items": items or [],
         })
-        return {"order_id": order.id, "order_no": order.code, "type": order_type, "status": "draft"}
+        return {
+            "order_id": order.id,
+            "order_no": order.code,
+            "type": order_type,
+            "status": "draft",
+            "version": order.version,
+        }
 
     return execute_write(
         "create_order_draft",
@@ -915,7 +921,13 @@ def update_order_draft(
             "delivery_address": delivery_address, "settlement_period": settlement_period,
             "settlement_method": settlement_method, "notes": notes, "items": items,
         })
-        return {"order_id": order.id, "order_no": order.code, "status": "draft"}
+        return {
+            "order_id": order.id,
+            "order_no": order.code,
+            "type": order_type,
+            "status": "draft",
+            "version": order.version,
+        }
 
     return execute_write(
         "update_order_draft",
@@ -936,9 +948,16 @@ def confirm_order(write_context: McpWriteContext, order_type: str, order_id: str
     payload = {"order_type": order_type, "order_id": order_id}
 
     def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
-        order = submit_order_service(db, order_type, order_id, approval.operator_name)
+        order = submit_order_service(
+            db,
+            order_type,
+            order_id,
+            approval.operator_name,
+            approval.draft_version,
+        )
         return {"order_id": order.id, "order_no": order.code,
-                "status": order.workflow_status, "is_submitted": True}
+                "type": order_type, "status": order.workflow_status,
+                "is_submitted": True, "version": order.version}
 
     return execute_write(
         "confirm_order",
@@ -1006,7 +1025,12 @@ def create_sample_request(
                 "unit_count": unit_count, "notes": specification,
             }] if (product_name or sku or quantity_per_unit is not None) else [],
         })
-        return {"sample_id": order.id, "sample_no": order.code, "status": "draft"}
+        return {
+            "sample_id": order.id,
+            "sample_no": order.code,
+            "status": "draft",
+            "version": order.version,
+        }
 
     return execute_write(
         "create_sample_request", write_context, payload, action, target_prefix="sample:"

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import time
@@ -8,13 +9,15 @@ from fastapi.testclient import TestClient
 from jose import jwt
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as SqlAlchemySession
 
 from app import mcp_server as mcp_server_module
 from app import models
 from app.config import Settings
 from app.database import SessionLocal
-from app.mcp_server import mcp
+from app.enums import FORMAL_FLOW
+from app.mcp_server import StaticServiceTokenVerifier, mcp
 
 
 @pytest.fixture(scope="module")
@@ -155,7 +158,7 @@ def _sign_write_arguments(name: str, arguments: dict) -> dict:
             return {
                 key: normalize(item)
                 for key, item in value.items()
-                if key != "write_context" and item is not None and item != []
+                if key != "write_context" and item is not None
             }
         if isinstance(value, list):
             return [normalize(item) for item in value]
@@ -164,6 +167,9 @@ def _sign_write_arguments(name: str, arguments: dict) -> dict:
         return value
 
     payload = normalize(arguments)
+    if name == "create_order_draft" and "items" not in payload:
+        payload["items"] = []
+    draft_version = context.pop("_approval_draft_version", 1)
     canonical = json.dumps(
         payload,
         ensure_ascii=False,
@@ -181,7 +187,7 @@ def _sign_write_arguments(name: str, arguments: dict) -> dict:
             "logical_target": context["logical_target"],
             "operation": name,
             "payload_hash": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
-            "draft_version": 1,
+            "draft_version": draft_version,
             "request_id": context["request_id"],
             "idempotency_key": context["idempotency_key"],
         },
@@ -191,12 +197,13 @@ def _sign_write_arguments(name: str, arguments: dict) -> dict:
     return arguments
 
 
-def _write_context(step: str, logical_target: str) -> dict:
+def _write_context(step: str, logical_target: str, draft_version: int = 1) -> dict:
     return {
         "idempotency_key": f"journey-100-{step}",
         "request_id": f"request-100-{step}",
         "logical_target": logical_target,
         "approval_grant": "AUTO_APPROVAL_GRANT_PLACEHOLDER_123456",
+        "_approval_draft_version": draft_version,
     }
 
 
@@ -319,6 +326,43 @@ def test_approval_grant_cannot_be_reused_for_a_different_payload(mcp_client):
     assert "APPROVAL_GRANT_INVALID" in result["content"][0]["text"]
 
 
+def test_approval_distinguishes_omitted_items_from_clear_all_items(mcp_client):
+    customer = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("items-binding-customer", "customer:items-binding"),
+            "customer_name": "明细审批客户",
+        },
+    )
+    order = _successful_write(
+        mcp_client,
+        "create_order_draft",
+        {
+            "write_context": _write_context("items-binding-order", "formal:items-binding"),
+            "order_type": "formal",
+            "name": "明细审批订单",
+            "customer_id": customer["customer_id"],
+            "items": [{"product_name": "牛肉", "quantity_per_unit": 1, "unit_count": 1}],
+        },
+    )
+    arguments = _sign_write_arguments(
+        "update_order_draft",
+        {
+            "write_context": _write_context("items-binding-update", f"formal:{order['order_id']}"),
+            "order_type": "formal",
+            "order_id": order["order_id"],
+            "notes": "只改备注",
+        },
+    )
+    arguments["items"] = []
+
+    result = _call_tool(mcp_client, "test-write-token", "update_order_draft", arguments)
+
+    assert result["isError"] is True
+    assert "APPROVAL_GRANT_INVALID" in result["content"][0]["text"]
+
+
 def test_every_write_tool_requires_attributed_write_context(mcp_client):
     tools = _list_tool_definitions(mcp_client, "test-write-token")
     write_tools = {
@@ -399,7 +443,7 @@ def test_full_write_journey_is_attributed_and_idempotent(mcp_client):
             ],
         },
     )
-    _successful_write(
+    updated_formal = _successful_write(
         mcp_client,
         "update_order_draft",
         {
@@ -433,7 +477,11 @@ def test_full_write_journey_is_attributed_and_idempotent(mcp_client):
         mcp_client,
         "confirm_order",
         {
-            "write_context": _write_context("formal-confirm", f"formal:{formal['order_id']}"),
+            "write_context": _write_context(
+                "formal-confirm",
+                f"formal:{formal['order_id']}",
+                updated_formal["version"],
+            ),
             "order_type": "formal",
             "order_id": formal["order_id"],
         },
@@ -642,7 +690,7 @@ def test_business_rejection_is_failed_and_requires_a_new_authorized_request(mcp_
     assert draft_request["status"] == "SUCCEEDED"
     assert draft_request["result"]["order_id"] == formal["order_id"]
 
-    _successful_write(
+    completed_draft = _successful_write(
         mcp_client,
         "update_order_draft",
         {
@@ -674,7 +722,9 @@ def test_business_rejection_is_failed_and_requires_a_new_authorized_request(mcp_
         "confirm_order",
         {
             "write_context": _write_context(
-                "retry-confirm-after-fix", f"formal:{formal['order_id']}"
+                "retry-confirm-after-fix",
+                f"formal:{formal['order_id']}",
+                completed_draft["version"],
             ),
             "order_type": "formal",
             "order_id": formal["order_id"],
@@ -708,6 +758,27 @@ def test_request_id_cannot_be_reused_for_another_write(mcp_client):
 
     assert conflict["isError"] is True
     assert "REQUEST_ID_CONFLICT" in conflict["content"][0]["text"]
+
+
+def test_idempotency_replay_requires_the_original_request_id(mcp_client):
+    first_context = _write_context("idem-request-first", "customer:idem-request")
+    arguments = {
+        "write_context": first_context,
+        "customer_name": "幂等请求客户",
+    }
+    _successful_write(mcp_client, "create_customer", arguments)
+    second_context = _write_context("idem-request-second", "customer:idem-request")
+    second_context["idempotency_key"] = first_context["idempotency_key"]
+
+    conflict = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "create_customer",
+        {"write_context": second_context, "customer_name": "幂等请求客户"},
+    )
+
+    assert conflict["isError"] is True
+    assert "APPROVAL_CONTEXT_CONFLICT" in conflict["content"][0]["text"]
 
 
 def test_order_write_rejects_missing_customer_reference(mcp_client):
@@ -781,7 +852,7 @@ def test_retryable_technical_failure_can_replay_the_same_authorized_request(
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise RuntimeError("temporary database fault")
+            raise RuntimeError("temporary database fault password=super-secret")
         return real_create(*args, **kwargs)
 
     monkeypatch.setattr(mcp_server_module, "create_customer_service", fail_once)
@@ -793,6 +864,8 @@ def test_retryable_technical_failure_can_replay_the_same_authorized_request(
 
     failed = _call_tool(mcp_client, "test-write-token", "create_customer", arguments)
     assert failed["isError"] is True
+    assert "super-secret" not in failed["content"][0]["text"]
+    assert "WRITE_FAILED_RETRYABLE" in failed["content"][0]["text"]
     readback = _call_tool(
         mcp_client,
         "test-write-token",
@@ -847,6 +920,50 @@ def test_commit_ack_loss_reads_back_committed_success(mcp_client, monkeypatch):
     assert json.loads(readback["content"][0]["text"])["status"] == "SUCCEEDED"
 
 
+def test_definite_commit_constraint_rejection_is_failed_not_reconciliation(mcp_client, monkeypatch):
+    real_commit = SqlAlchemySession.commit
+    injected = False
+
+    def reject_success_commit(session):
+        nonlocal injected
+        committing_success = any(
+            isinstance(item, models.McpWriteRequest) and item.status == "SUCCEEDED"
+            for item in session.dirty
+        )
+        if committing_success and not injected:
+            injected = True
+            raise IntegrityError(
+                "INSERT INTO secret_table(password)",
+                {"password": "must-not-leak"},
+                Exception("constraint rejected"),
+            )
+        return real_commit(session)
+
+    monkeypatch.setattr(SqlAlchemySession, "commit", reject_success_commit)
+    context = _write_context("commit-rejected", "customer:commit-rejected")
+
+    result = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "create_customer",
+        {"write_context": context, "customer_name": "约束拒绝客户"},
+    )
+
+    assert injected is True
+    assert result["isError"] is True
+    assert "DATABASE_WRITE_REJECTED" in result["content"][0]["text"]
+    assert "must-not-leak" not in result["content"][0]["text"]
+    readback = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "get_mcp_write_request",
+        {"request_id": context["request_id"]},
+    )
+    payload = json.loads(readback["content"][0]["text"])
+    assert payload["status"] == "FAILED"
+    assert payload["error_code"] == "HTTP_422"
+
+
 def test_forged_approval_grant_cannot_attribute_a_write(mcp_client):
     context = _write_context("forged-approval", "customer:forged-approval")
     context["approval_grant"] = jwt.encode(
@@ -876,6 +993,15 @@ def test_forged_approval_grant_cannot_attribute_a_write(mcp_client):
 
 def test_write_tools_reject_missing_business_entity_references(mcp_client):
     cases = [
+        (
+            "create_order_draft",
+            {
+                "write_context": _write_context("missing-supplier", "formal:missing-supplier"),
+                "order_type": "formal",
+                "name": "引用不存在供应商的订单",
+                "items": [{"product_name": "牛肉", "supplier_id": "missing-supplier"}],
+            },
+        ),
         (
             "update_sample",
             {
@@ -964,3 +1090,200 @@ def test_commercial_terms_reject_customer_order_mismatch(mcp_client):
 
     assert result["isError"] is True
     assert "ENTITY_REFERENCE_INVALID" in result["content"][0]["text"]
+
+
+def test_confirm_order_requires_the_approved_draft_version(mcp_client):
+    customer = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("version-customer", "customer:version-customer"),
+            "customer_name": "版本围栏客户",
+        },
+    )
+    order = _successful_write(
+        mcp_client,
+        "create_order_draft",
+        {
+            "write_context": _write_context("version-order", "formal:version-order"),
+            "order_type": "formal",
+            "name": "版本围栏订单",
+            "customer_id": customer["customer_id"],
+            "delivery_date": "2026-09-30",
+            "items": [{"product_name": "牛肉", "quantity_per_unit": 1, "unit_count": 1}],
+        },
+    )
+    updated = _successful_write(
+        mcp_client,
+        "update_order_draft",
+        {
+            "write_context": _write_context("version-update", f"formal:{order['order_id']}"),
+            "order_type": "formal",
+            "order_id": order["order_id"],
+            "notes": "审批后发生变化",
+        },
+    )
+
+    stale = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "confirm_order",
+        {
+            "write_context": _write_context(
+                "version-stale-confirm", f"formal:{order['order_id']}", order["version"]
+            ),
+            "order_type": "formal",
+            "order_id": order["order_id"],
+        },
+    )
+    assert stale["isError"] is True
+    assert "ORDER_VERSION_CONFLICT" in stale["content"][0]["text"]
+
+    confirmed = _successful_write(
+        mcp_client,
+        "confirm_order",
+        {
+            "write_context": _write_context(
+                "version-current-confirm", f"formal:{order['order_id']}", updated["version"]
+            ),
+            "order_type": "formal",
+            "order_id": order["order_id"],
+        },
+    )
+    already_submitted = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "confirm_order",
+        {
+            "write_context": _write_context(
+                "version-second-confirm",
+                f"formal:{order['order_id']}",
+                confirmed["version"],
+            ),
+            "order_type": "formal",
+            "order_id": order["order_id"],
+        },
+    )
+    assert already_submitted["isError"] is True
+    assert "ORDER_ALREADY_SUBMITTED" in already_submitted["content"][0]["text"]
+
+
+def test_suspended_order_cannot_advance_through_generic_status_tool(mcp_client):
+    customer = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("suspend-customer", "customer:suspend-customer"),
+            "customer_name": "中止流程客户",
+        },
+    )
+    order = _successful_write(
+        mcp_client,
+        "create_order_draft",
+        {
+            "write_context": _write_context("suspend-order", "formal:suspend-order"),
+            "order_type": "formal",
+            "name": "中止流程订单",
+            "customer_id": customer["customer_id"],
+            "delivery_date": "2026-10-01",
+            "items": [{"product_name": "牛肉", "quantity_per_unit": 1, "unit_count": 1}],
+        },
+    )
+    _successful_write(
+        mcp_client,
+        "confirm_order",
+        {
+            "write_context": _write_context(
+                "suspend-confirm", f"formal:{order['order_id']}", order["version"]
+            ),
+            "order_type": "formal",
+            "order_id": order["order_id"],
+        },
+    )
+    with SessionLocal() as db:
+        persisted = db.get(models.FormalOrder, order["order_id"])
+        persisted.is_suspended = True
+        persisted.status_before_suspension = persisted.workflow_status
+        db.commit()
+
+    result = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "update_business_status",
+        {
+            "write_context": _write_context("suspend-advance", f"formal:{order['order_id']}"),
+            "entity_type": "formal",
+            "entity_id": order["order_id"],
+            "status": FORMAL_FLOW[1].value,
+        },
+    )
+
+    assert result["isError"] is True
+    assert "已中止订单不能推进流程" in result["content"][0]["text"]
+
+
+def test_sample_link_rejects_cross_customer_provenance(mcp_client):
+    first = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("link-first-customer", "customer:link-first"),
+            "customer_name": "样品客户",
+        },
+    )
+    second = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("link-second-customer", "customer:link-second"),
+            "customer_name": "正式单客户",
+        },
+    )
+    sample = _successful_write(
+        mcp_client,
+        "create_sample_request",
+        {
+            "write_context": _write_context("link-sample", "sample:link-sample"),
+            "customer_id": first["customer_id"],
+            "sample_name": "跨客户样品",
+        },
+    )
+    formal = _successful_write(
+        mcp_client,
+        "create_order_draft",
+        {
+            "write_context": _write_context("link-formal", "formal:link-formal"),
+            "order_type": "formal",
+            "name": "跨客户正式单",
+            "customer_id": second["customer_id"],
+        },
+    )
+
+    result = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "link_business_entities",
+        {
+            "write_context": _write_context("link-cross-customer", f"formal:{formal['order_id']}"),
+            "source_type": "sample",
+            "source_id": sample["sample_id"],
+            "target_type": "formal",
+            "target_id": formal["order_id"],
+            "relation_type": "converted_to",
+        },
+    )
+
+    assert result["isError"] is True
+    assert "ENTITY_REFERENCE_INVALID" in result["content"][0]["text"]
+
+
+def test_rotated_service_tokens_reject_the_previous_credentials():
+    verifier = StaticServiceTokenVerifier("new-read-token", "new-write-token")
+
+    assert asyncio.run(verifier.verify_token("test-read-token")) is None
+    assert asyncio.run(verifier.verify_token("test-write-token")) is None
+    assert asyncio.run(verifier.verify_token("new-read-token")).scopes == ["kehuzx:read"]
+    assert asyncio.run(verifier.verify_token("new-write-token")).scopes == [
+        "kehuzx:read",
+        "kehuzx:write",
+    ]
