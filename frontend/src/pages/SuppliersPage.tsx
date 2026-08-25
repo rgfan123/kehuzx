@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { App, Button, Drawer, Form, Input, message, Modal, Space, Table } from 'antd'
+import { App, Button, Drawer, Form, Input, message, Space, Table } from 'antd'
 import { api } from '../api'
 import type { Page, Supplier } from '../types'
 import { ErrorBlock, PageTitle, StatusTag, TableTitle } from '../components/Common'

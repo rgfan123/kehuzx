@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  App, Button, Collapse, DatePicker, Descriptions, Divider, Drawer, Form, Input, message,
-  Modal, Space, Table, Tabs, Tag, Timeline,
+  App, Button, DatePicker, Descriptions, Divider, Drawer, Form, Input, message,
+  Space, Table, Tabs, Tag, Timeline,
 } from 'antd'
 import dayjs from 'dayjs'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import type { Customer, Demand, OperationLog, Order, Template } from '../types'
-import { ACTION_TEXT, ENTITY_TEXT } from '../types'
+import { ACTION_TEXT } from '../types'
 import { OrderProductDetails, ProductDetails, ProductFieldsForm } from '../components/BusinessFields'
 import { ErrorBlock, LoadingBlock, PageTitle, StatusTag, TableTitle } from '../components/Common'
 
-const text = (value?: string | number | boolean | null) =>
+const text = (value: unknown) =>
   value === undefined || value === null || value === '' ? '无' : typeof value === 'boolean' ? (value ? '是' : '否') : String(value)
 
 function formatLogDetail(raw?: string) {
@@ -53,7 +53,7 @@ function formatLogDetail(raw?: string) {
   }
 }
 
-function RecordLogs({ entityType, entityId, entityName }: { entityType: string; entityId: string; entityName?: string }) {
+function RecordLogs({ entityType, entityId }: { entityType: string; entityId: string }) {
   const [logs, setLogs] = useState<OperationLog[]>([])
   const [loading, setLoading] = useState(false)
 
@@ -543,7 +543,7 @@ export default function CustomerDetailPage() {
 
       {/* Record-level operation logs */}
       <Drawer title={`"${customer.name}" 操作日志`} open={logsOpen} onClose={() => setLogsOpen(false)} width={600}>
-        <RecordLogs entityType="customer" entityId={customer.id} entityName={customer.name} />
+        <RecordLogs entityType="customer" entityId={customer.id} />
       </Drawer>
     </>
   )

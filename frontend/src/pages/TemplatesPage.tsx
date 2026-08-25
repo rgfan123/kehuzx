@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { App, Button, Descriptions, Divider, Drawer, Form, Input, InputNumber, message, Modal, Select, Space, Table } from 'antd'
+import { App, Button, Descriptions, Divider, Drawer, Form, Input, message, Select, Space, Table } from 'antd'
 import { useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import type { Customer, Page, Template } from '../types'
@@ -7,6 +7,7 @@ import { ErrorBlock, MetricStrip, PageTitle, StatusTag, TableTitle } from '../co
 import { ProductDetails, ProductFieldsForm } from '../components/BusinessFields'
 
 const blankPage: Page<Template> = { items: [], page: 1, pageSize: 10, total: 0 }
+const COPIED_TEMPLATE_KEY = 'copied-sample-template'
 
 export default function TemplatesPage() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -138,6 +139,7 @@ export default function TemplatesPage() {
   const copyTemplate = async (template: Template) => {
     try {
       await api.duplicateTemplate(template.id)
+      sessionStorage.setItem(COPIED_TEMPLATE_KEY, JSON.stringify({ id: template.id }))
       message.success(`模板"${template.name}"已复制`)
       await load()
     } catch (e) {

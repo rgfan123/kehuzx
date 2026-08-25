@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Card, Tag, Timeline, Typography } from 'antd'
-import { ClockCircleOutlined, ExclamationCircleOutlined, FileTextOutlined } from '@ant-design/icons'
+import { ExclamationCircleOutlined, FileTextOutlined } from '@ant-design/icons'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api'
 import type { DashboardData } from '../types'
-import { SAMPLE_FLOW_TEXT, FORMAL_FLOW_TEXT, ACTION_TEXT, ENTITY_TEXT } from '../types'
+import { ACTION_TEXT, ENTITY_TEXT } from '../types'
 import { ErrorBlock, MetricStrip, PageTitle } from '../components/Common'
 
 export default function DashboardPage() {

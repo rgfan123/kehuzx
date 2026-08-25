@@ -66,11 +66,15 @@ MCP 地址为 `http://127.0.0.1:9100/mcp`。通用 Agent 客户端使用 read to
 
 ```powershell
 Set-Location frontend
-npm install
+npm ci
 npm run dev
 ```
 
 页面：http://127.0.0.1:5173
+
+前端工具链使用 Node.js `20.19+`（20.x）或 `22.12+`，Playwright 联调后端使用
+Python `3.11`–`3.13`。Windows 可将 Python 虚拟环境建在仓库根目录 `.venv`；若使用
+其他路径，运行 E2E 前设置 `KEHUZX_E2E_PYTHON` 为该环境的 `python.exe` 完整路径。
 
 ## 演示模式
 
@@ -94,12 +98,15 @@ $env:DATABASE_URL='sqlite:///:memory:'
 ..\.venv\Scripts\alembic.exe upgrade head
 
 Set-Location ..\frontend
+npm ci
 npm run lint
 npm run build
-npx playwright test
+npm run test:e2e
 ```
 
-Playwright 默认验证运行在 `http://127.0.0.1:5174` 的联调服务，可在 `frontend/playwright.config.ts` 调整。
+`npm run test:e2e` 会启动受控的 SQLite 演示后端（`127.0.0.1:8000`）与前端
+（`127.0.0.1:5174`），结束后自动关闭；启动失败时会保留对应服务日志。首次在新机器
+运行 Playwright 时先执行 `npx playwright install chromium`。
 
 ## 已确认业务规则
 

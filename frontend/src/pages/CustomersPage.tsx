@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { App, Button, Col, Drawer, Form, Input, message, Modal, Row, Select, Space, Table, Tag } from 'antd'
+import { App, Button, Col, Drawer, Form, Input, message, Row, Select, Space, Table, Tag } from 'antd'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import type { Customer, Page } from '../types'
@@ -181,7 +181,13 @@ export default function CustomersPage() {
             allowClear
             placeholder="客户状态"
             value={statusFilter}
-            onChange={(v) => setSearchParams((prev) => { const p = new URLSearchParams(prev); v ? p.set('status', v) : p.delete('status'); p.set('page', '1'); return p })}
+            onChange={(v) => setSearchParams((prev) => {
+              const p = new URLSearchParams(prev)
+              if (v) p.set('status', v)
+              else p.delete('status')
+              p.set('page', '1')
+              return p
+            })}
             options={[{ value: '潜在' }, { value: '合作中' }, { value: '暂停' }]}
             style={{ width: 140 }}
           />
