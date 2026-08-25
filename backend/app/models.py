@@ -35,11 +35,11 @@ class ProductFieldsMixin:
     processing_method: Mapped[str | None] = mapped_column(String(100), nullable=True)
     product_form: Mapped[str | None] = mapped_column(String(100), nullable=True)
     fat_lean_ratio: Mapped[str | None] = mapped_column(String(50), nullable=True)
-    cut_length: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
+    cut_length: Mapped[str | None] = mapped_column(String(50), nullable=True)
     length_unit: Mapped[str] = mapped_column(String(20), default="cm")
-    cut_width: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
+    cut_width: Mapped[str | None] = mapped_column(String(50), nullable=True)
     width_unit: Mapped[str] = mapped_column(String(20), default="cm")
-    cut_thickness: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
+    cut_thickness: Mapped[str | None] = mapped_column(String(50), nullable=True)
     thickness_unit: Mapped[str] = mapped_column(String(20), default="mm")
     trimming_grade: Mapped[str | None] = mapped_column(String(100), nullable=True)
     processing_details: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -79,6 +79,7 @@ class Customer(Base, TimestampMixin):
     address: Mapped[str | None] = mapped_column(String(500), nullable=True)
     status: Mapped[str | None] = mapped_column(String(50), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     demands: Mapped[list["CustomerDemand"]] = relationship(back_populates="customer")
 
@@ -93,6 +94,7 @@ class CustomerDemand(Base, TimestampMixin, ProductFieldsMixin):
     customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"), index=True)
     expected_delivery_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     customer: Mapped[Customer] = relationship(back_populates="demands")
 
 
@@ -154,6 +156,7 @@ class OrderFieldsMixin:
 # ── Order Items (shared by sample & formal order items) ───────────────
 
 class OrderItemFieldsMixin(ProductFieldsMixin):
+    sku: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     source_template_id: Mapped[str | None] = mapped_column(
         ForeignKey("sample_templates.id"), nullable=True, index=True
     )
@@ -245,3 +248,39 @@ class OperationLog(Base):
     operator: Mapped[str] = mapped_column(String(100))
     change_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+# ── Business Notes (沟通备注，来自 MCP/AI) ─────────────────────────────
+
+class BusinessNote(Base):
+    __tablename__ = "business_notes"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_str)
+    entity_type: Mapped[str] = mapped_column(String(30), index=True)
+    entity_id: Mapped[str] = mapped_column(String(36), index=True)
+    content: Mapped[str] = mapped_column(Text)
+    source: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    operator: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+# ── Commercial Terms (商务条件，来自 MCP/AI) ────────────────────────────
+
+class CommercialTerms(Base):
+    __tablename__ = "commercial_terms"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_str)
+    customer_id: Mapped[str | None] = mapped_column(ForeignKey("customers.id"), nullable=True, index=True)
+    order_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    order_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    payment_terms: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    reconciliation_date: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    payment_date: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    credit_days: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    invoice_requirement: Mapped[str | None] = mapped_column(Text, nullable=True)
+    moq: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    quoted_price: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    target_price: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    remark: Mapped[str | None] = mapped_column(Text, nullable=True)
+    operator: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    customer: Mapped[Customer | None] = relationship()

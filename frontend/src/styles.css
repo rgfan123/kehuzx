@@ -65,6 +65,22 @@ button, input, textarea { letter-spacing: 0; }
 .detail-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
 .order-steps { margin-bottom: 28px; overflow-x: auto; }
 
+.wf-log-section { border: 1px solid #e8edf2; border-radius: 8px; overflow: hidden; }
+.wf-log-toggle-bar { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #f6f8fa; border: 0; cursor: pointer; font: inherit; color: inherit; }
+.wf-log-toggle-bar:hover { background: #eef2f6; }
+.wf-log-title { font-weight: 600; }
+.wf-log-latest { flex: 1; text-align: left; font-size: 13px; color: #666; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-log-toggle { font-size: 13px; color: #1677ff; white-space: nowrap; }
+.wf-log-body { padding: 0 14px 12px; }
+
+.wf-log-bubble { background: #f7f9fb; border: 1px solid #e8edf2; border-radius: 8px; padding: 8px 12px; margin-bottom: 2px; }
+.wf-log-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; }
+.wf-log-action { font-weight: 600; color: #1f2d3d; }
+.wf-log-time { font-size: 12px; color: #999; }
+.wf-log-flow { font-size: 13px; color: #666; }
+.wf-log-notes { font-size: 13px; margin-top: 4px; color: #333; white-space: pre-wrap; }
+.wf-log-operator { font-size: 12px; color: #999; margin-top: 2px; }
+
 @media (max-width: 1000px) {
   .metric-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metric:nth-child(2) { border-right: 0; }

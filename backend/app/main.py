@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload
@@ -12,13 +12,13 @@ from app.config import settings
 from app.database import Base, engine, get_db
 from app.enums import FormalStatus, SampleStatus
 from app.schemas import (
-    CustomerCreate, CustomerOut, DemandBase, DemandOut, LoginRequest, LoginResponse,
-    OperationLogOut, OrderBase, OrderOut, Page, SupplierBase, SupplierOut,
+    AdvanceBody, CustomerCreate, CustomerOut, DemandBase, DemandOut, LoginRequest, LoginResponse,
+    OperationLogOut, OrderBase, OrderOut, Page, RollbackBody, SupplierBase, SupplierOut,
     SuspendBody, TemplateCreate, TemplateOut, TemplateStatusBody, UserOut,
 )
 from app.services import (
     advance_order, business_code, calc_settlement_amount, compute_changes,
-    model_to_dict, order_to_dict, page_query, resume_order, save_log,
+    model_to_dict, order_to_dict, page_query, resume_order, rollback_order, save_log,
     suspend_order, update_order_from_payload, validate_submit,
 )
 
@@ -972,11 +972,13 @@ def _register_order_routes(order_type: str):
     @app.post(f"{prefix}/{{order_id}}/advance", response_model=OrderOut, name=f"advance_{label}_order")
     def advance(
         order_id: str,
+        payload: AdvanceBody | None = Body(default=None),
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
         order = _get_order(order_type, order_id, db)
-        advance_order(db, order, order_type, get_operator_name(user))
+        advance_order(db, order, order_type, get_operator_name(user),
+                      notes=(payload.notes if payload else None))
         db.commit()
         db.refresh(order)
         return order_to_dict(order)
@@ -1002,6 +1004,20 @@ def _register_order_routes(order_type: str):
     ):
         order = _get_order(order_type, order_id, db)
         resume_order(db, order, order_type, get_operator_name(user))
+        db.commit()
+        db.refresh(order)
+        return order_to_dict(order)
+
+    @app.post(f"{prefix}/{{order_id}}/rollback", response_model=OrderOut, name=f"rollback_{label}_order")
+    def rollback(
+        order_id: str,
+        payload: RollbackBody,
+        db: Session = Depends(get_db),
+        user: models.User = Depends(get_current_user),
+    ):
+        order = _get_order(order_type, order_id, db)
+        rollback_order(db, order, order_type, payload.target_status,
+                       get_operator_name(user), payload.notes)
         db.commit()
         db.refresh(order)
         return order_to_dict(order)

@@ -61,6 +61,12 @@ export interface OperationLog {
   change_detail?: string; created_at: string;
 }
 
+export interface WorkflowLog {
+  id: string; order_type: string; order_id: string; action: string;
+  from_status?: string; to_status?: string; operator: string;
+  notes?: string; created_at: string;
+}
+
 // Workflow display config
 export const SAMPLE_FLOW_TEXT: Record<string, string> = {
   SAMPLE_COMMUNICATION: '样品沟通',

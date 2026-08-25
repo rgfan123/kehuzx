@@ -82,11 +82,11 @@ class ProductFields(BaseModel):
     processing_method: str | None = None
     product_form: str | None = None
     fat_lean_ratio: str | None = None
-    cut_length: Decimal | None = Field(default=None, ge=0)
+    cut_length: str | None = None
     length_unit: str = "cm"
-    cut_width: Decimal | None = Field(default=None, ge=0)
+    cut_width: str | None = None
     width_unit: str = "cm"
-    cut_thickness: Decimal | None = Field(default=None, ge=0)
+    cut_thickness: str | None = None
     thickness_unit: str = "mm"
     trimming_grade: str | None = None
     processing_details: str | None = None
@@ -219,6 +219,15 @@ class OrderOut(ORMModel):
 
 class SuspendBody(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
+
+
+class AdvanceBody(BaseModel):
+    notes: str | None = None
+
+
+class RollbackBody(BaseModel):
+    target_status: str
+    notes: str | None = None
 
 
 # ── Operation Log ─────────────────────────────────────────────────────

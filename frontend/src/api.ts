@@ -1,4 +1,4 @@
-import type { Customer, DashboardData, Demand, LoginResponse, OperationLog, Order, Page, Supplier, Template, User } from './types'
+import type { Customer, DashboardData, Demand, LoginResponse, OperationLog, Order, Page, Supplier, Template, User, WorkflowLog } from './types'
 
 const TOKEN_KEY = 'khzx-token'
 const USER_KEY = 'khzx-user'
@@ -93,6 +93,7 @@ export const api = {
   order: (type: 'sample' | 'formal', id: string) => request<Order>(`/api/${type === 'sample' ? 'sample-orders' : 'formal-orders'}/${id}`),
   createOrder: (type: 'sample' | 'formal', data: Record<string, unknown>) => request<Order>(`/api/${type === 'sample' ? 'sample-orders' : 'formal-orders'}`, { method: 'POST', body: JSON.stringify(data) }),
   updateOrder: (type: 'sample' | 'formal', id: string, data: Record<string, unknown>) => request<Order>(`/api/${type === 'sample' ? 'sample-orders' : 'formal-orders'}/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
-  orderAction: (type: 'sample' | 'formal', id: string, action: 'submit' | 'advance' | 'suspend' | 'resume', body?: unknown) => request<Order>(`/api/${type === 'sample' ? 'sample-orders' : 'formal-orders'}/${id}/${action}`, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
+  orderAction: (type: 'sample' | 'formal', id: string, action: 'submit' | 'advance' | 'suspend' | 'resume' | 'rollback', body?: unknown) => request<Order>(`/api/${type === 'sample' ? 'sample-orders' : 'formal-orders'}/${id}/${action}`, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
+  workflowLogs: (orderType: 'sample' | 'formal', orderId: string) => request<WorkflowLog[]>(`/api/workflow-logs?order_type=${orderType}&order_id=${orderId}`),
   deleteOrder: (type: 'sample' | 'formal', id: string) => request<void>(`/api/${type === 'sample' ? 'sample-orders' : 'formal-orders'}/${id}`, { method: 'DELETE' }),
 }

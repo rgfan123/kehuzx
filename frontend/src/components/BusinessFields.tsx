@@ -1,9 +1,10 @@
-import { Collapse, Descriptions, Divider, Form, Input, InputNumber, Select } from 'antd'
+import { Collapse, Descriptions, Divider, Form, Input, InputNumber, Select, Space } from 'antd'
 import type { OrderItem, ProductFields } from '../types'
 
 type Prefix = Array<string | number>
 type Section = 'basic' | 'spec' | 'price'
 const field = (prefix: Prefix | undefined, key: string) => prefix ? [...prefix, key] : key
+export const SIZE_UNIT_OPTIONS = [{ value: 'cm', label: 'cm' }, { value: 'mm', label: 'mm' }]
 
 export function ProductFieldsForm({ prefix, sections = ['basic', 'spec', 'price'] }: { prefix?: Prefix; sections?: Section[] }) {
   return <>
@@ -17,9 +18,9 @@ export function ProductFieldsForm({ prefix, sections = ['basic', 'spec', 'price'
     {sections.includes('spec') && <div className="field-section"><Divider orientation="left">产品规格</Divider><div className="field-grid">
       <Form.Item label="加工方式" name={field(prefix, 'processing_method')}><Input /></Form.Item><Form.Item label="产品形态" name={field(prefix, 'product_form')}><Input /></Form.Item>
       <Form.Item label="肥瘦比例" name={field(prefix, 'fat_lean_ratio')}><Input /></Form.Item><Form.Item label="精修等级" name={field(prefix, 'trimming_grade')}><Input /></Form.Item>
-      <Form.Item label="切割长度" name={field(prefix, 'cut_length')}><InputNumber min={0} className="full-width" /></Form.Item><Form.Item label="长度单位" name={field(prefix, 'length_unit')}><Input placeholder="cm" /></Form.Item>
-      <Form.Item label="切割宽度" name={field(prefix, 'cut_width')}><InputNumber min={0} className="full-width" /></Form.Item><Form.Item label="宽度单位" name={field(prefix, 'width_unit')}><Input placeholder="cm" /></Form.Item>
-      <Form.Item label="切割厚度" name={field(prefix, 'cut_thickness')}><InputNumber min={0} className="full-width" /></Form.Item><Form.Item label="厚度单位" name={field(prefix, 'thickness_unit')}><Input placeholder="mm" /></Form.Item>
+      <Form.Item label="切割长度"><Space.Compact style={{ width: '100%' }}><Form.Item name={field(prefix, 'cut_length')} noStyle><Input placeholder="如 6-8" /></Form.Item><Form.Item name={field(prefix, 'length_unit')} noStyle><Select style={{ width: 70 }} options={SIZE_UNIT_OPTIONS} /></Form.Item></Space.Compact></Form.Item>
+      <Form.Item label="切割宽度"><Space.Compact style={{ width: '100%' }}><Form.Item name={field(prefix, 'cut_width')} noStyle><Input placeholder="如 6-8" /></Form.Item><Form.Item name={field(prefix, 'width_unit')} noStyle><Select style={{ width: 70 }} options={SIZE_UNIT_OPTIONS} /></Form.Item></Space.Compact></Form.Item>
+      <Form.Item label="切割厚度"><Space.Compact style={{ width: '100%' }}><Form.Item name={field(prefix, 'cut_thickness')} noStyle><Input placeholder="如 2-3" /></Form.Item><Form.Item name={field(prefix, 'thickness_unit')} noStyle><Select style={{ width: 70 }} options={SIZE_UNIT_OPTIONS} /></Form.Item></Space.Compact></Form.Item>
     </div><Form.Item label="加工规格详细" name={field(prefix, 'processing_details')}><Input.TextArea rows={3} /></Form.Item><Form.Item label="包装方案" name={field(prefix, 'packaging_plan')}><Input.TextArea rows={3} /></Form.Item></div>}
     {sections.includes('price') && <div className="field-section"><Divider orientation="left">单份供价</Divider><div className="field-grid">
       <Form.Item label="单位价格" name={field(prefix, 'unit_price')}><InputNumber min={0} precision={2} className="full-width" /></Form.Item><Form.Item label="价格单位" name={field(prefix, 'price_currency')}><Input placeholder="元" /></Form.Item>

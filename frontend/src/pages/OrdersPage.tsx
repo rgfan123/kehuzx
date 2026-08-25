@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   App, Button, Checkbox, DatePicker, Descriptions, Divider, Drawer, Form, Input, InputNumber, message,
-  Modal, Select, Space, Steps, Table, Tag,
+  Modal, Select, Space, Steps, Table, Tag, Timeline,
 } from 'antd'
 import dayjs from 'dayjs'
 import { useSearchParams } from 'react-router-dom'
 import { api } from '../api'
-import type { Customer, Order, Page, ProductFields, Supplier, Template } from '../types'
+import type { Customer, Order, Page, ProductFields, Supplier, Template, WorkflowLog } from '../types'
 import { SAMPLE_FLOW_TEXT, FORMAL_FLOW_TEXT } from '../types'
-import { OrderProductDetails } from '../components/BusinessFields'
+import { OrderProductDetails, SIZE_UNIT_OPTIONS } from '../components/BusinessFields'
 import { ErrorBlock, MetricStrip, PageTitle, StatusTag, TableTitle } from '../components/Common'
 
 const SAMPLE_FLOW = ['SAMPLE_COMMUNICATION', 'FACTORY_COMMUNICATION', 'SAMPLE_PRODUCING', 'SAMPLE_COMPLETED', 'SAMPLE_DELIVERY', 'PRODUCT_CONFIRMED']
 const FORMAL_FLOW = ['ORDER_COMMUNICATION', 'FACTORY_COMMUNICATION', 'ORDER_PRODUCING', 'ORDER_COMPLETED', 'DELIVERED_TO_CUSTOMER']
 const FLOW_TEXT: Record<string, string> = { ...SAMPLE_FLOW_TEXT, ...FORMAL_FLOW_TEXT }
+const WF_ACTION_TEXT: Record<string, string> = { SUBMIT: '提交', ADVANCE: '推进', SUSPEND: '中止', RESUME: '恢复', ROLLBACK: '打回', STATUS_CHANGE: '状态变更' }
 
 const text = (value: unknown) => value === null || value === undefined || value === '' ? '无' : String(value)
 
@@ -137,18 +138,24 @@ function ProductEditModal({
           <Form.Item label="产品形态" name="product_form" style={{ marginBottom: 8 }}><Input /></Form.Item>
           <Form.Item label="肥瘦比例" name="fat_lean_ratio" style={{ marginBottom: 8 }}><Input /></Form.Item>
           <Form.Item label="精修等级" name="trimming_grade" style={{ marginBottom: 8 }}><Input /></Form.Item>
-          <Form.Item label="切割长度" name="cut_length" style={{ marginBottom: 8 }}>
-            <InputNumber min={0} className="full-width" />
+          <Form.Item label="切割长度" style={{ marginBottom: 8 }}>
+            <Space.Compact style={{ width: '100%' }}>
+              <Form.Item name="cut_length" noStyle><Input placeholder="如 6-8" /></Form.Item>
+              <Form.Item name="length_unit" noStyle><Select style={{ width: 70 }} options={SIZE_UNIT_OPTIONS} /></Form.Item>
+            </Space.Compact>
           </Form.Item>
-          <Form.Item label="长度单位" name="length_unit" style={{ marginBottom: 8 }}><Input placeholder="cm" /></Form.Item>
-          <Form.Item label="切割宽度" name="cut_width" style={{ marginBottom: 8 }}>
-            <InputNumber min={0} className="full-width" />
+          <Form.Item label="切割宽度" style={{ marginBottom: 8 }}>
+            <Space.Compact style={{ width: '100%' }}>
+              <Form.Item name="cut_width" noStyle><Input placeholder="如 6-8" /></Form.Item>
+              <Form.Item name="width_unit" noStyle><Select style={{ width: 70 }} options={SIZE_UNIT_OPTIONS} /></Form.Item>
+            </Space.Compact>
           </Form.Item>
-          <Form.Item label="宽度单位" name="width_unit" style={{ marginBottom: 8 }}><Input placeholder="cm" /></Form.Item>
-          <Form.Item label="切割厚度" name="cut_thickness" style={{ marginBottom: 8 }}>
-            <InputNumber min={0} className="full-width" />
+          <Form.Item label="切割厚度" style={{ marginBottom: 8 }}>
+            <Space.Compact style={{ width: '100%' }}>
+              <Form.Item name="cut_thickness" noStyle><Input placeholder="如 2-3" /></Form.Item>
+              <Form.Item name="thickness_unit" noStyle><Select style={{ width: 70 }} options={SIZE_UNIT_OPTIONS} /></Form.Item>
+            </Space.Compact>
           </Form.Item>
-          <Form.Item label="厚度单位" name="thickness_unit" style={{ marginBottom: 8 }}><Input placeholder="mm" /></Form.Item>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px 16px' }}>
           <Form.Item label="加工规格详细" name="processing_details" style={{ marginBottom: 8 }}><Input.TextArea rows={2} /></Form.Item>
@@ -224,6 +231,11 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
   const [exportModalOpen, setExportModalOpen] = useState(false)
   const [exportSelected, setExportSelected] = useState<number[]>([])
   const [exporting, setExporting] = useState(false)
+
+  // Workflow log state
+  const [workflowLogs, setWorkflowLogs] = useState<WorkflowLog[]>([])
+  const [logsLoading, setLogsLoading] = useState(false)
+  const [logsExpanded, setLogsExpanded] = useState(false)
 
   const reqRef = useRef(0)
 
@@ -425,17 +437,47 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
       return
     }
 
+    if (action === 'advance') {
+      let note = ''
+      try {
+        await modal.confirm({
+          title: '进入下一流程？',
+          content: (
+            <div>
+              <p style={{ color: '#666', marginBottom: 8 }}>系统将按预设顺序推进到下一状态，可填写本阶段沟通说明：</p>
+              <Input.TextArea placeholder="本次推进的沟通说明（可选）" rows={3} onChange={(e) => { note = e.target.value }} />
+            </div>
+          ),
+          okText: '确认推进',
+          cancelText: '取消',
+          onOk: async () => {
+            setBusyOrderId(order.id)
+            try {
+              await api.orderAction(type, order.id, 'advance', { notes: note.trim() || undefined })
+              message.success('流程推进成功')
+              await load()
+            } catch (e) {
+              message.error((e as Error).message)
+            } finally {
+              setBusyOrderId(null)
+            }
+          },
+        })
+      } catch { /* cancelled */ }
+      return
+    }
+
     try {
       await modal.confirm({
-        title: action === 'advance' ? '进入下一流程？' : '取消中止并恢复？',
-        content: action === 'advance' ? '系统将按预设顺序推进到下一状态。' : '订单会恢复到中止前的流程状态。',
+        title: '取消中止并恢复？',
+        content: '订单会恢复到中止前的流程状态。',
         okText: '确认',
         cancelText: '取消',
         onOk: async () => {
           setBusyOrderId(order.id)
           try {
-            await api.orderAction(type, order.id, action)
-            message.success(action === 'advance' ? '流程推进成功' : '订单已恢复')
+            await api.orderAction(type, order.id, 'resume')
+            message.success('订单已恢复')
             await load()
           } catch (e) {
             message.error((e as Error).message)
@@ -445,6 +487,65 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
         },
       })
     } catch { /* cancelled */ }
+  }
+
+  const doRollback = async (order: Order) => {
+    if (busyOrderId) return
+    const beforeStatus = order.workflow_status || ''
+    const beforeIndex = flow.indexOf(beforeStatus)
+    const options = flow.slice(0, Math.max(0, beforeIndex + 1)).map((key) => ({ value: key, label: FLOW_TEXT[key] }))
+    let target = beforeStatus
+    let note = ''
+    try {
+      await modal.confirm({
+        title: '打回订单',
+        content: (
+          <div>
+            <p style={{ color: '#666', marginBottom: 8 }}>选择要打回到的阶段（不能晚于中止前状态）：</p>
+            <Select
+              defaultValue={target}
+              style={{ width: '100%', marginBottom: 12 }}
+              options={options}
+              onChange={(v) => { target = v }}
+            />
+            <Input.TextArea placeholder="打回说明（可选）" rows={2} onChange={(e) => { note = e.target.value }} />
+          </div>
+        ),
+        okText: '确认打回',
+        cancelText: '取消',
+        onOk: async () => {
+          if (!target) { message.error('请选择打回阶段'); return Promise.reject() }
+          setBusyOrderId(order.id)
+          try {
+            await api.orderAction(type, order.id, 'rollback', { target_status: target, notes: note.trim() || undefined })
+            message.success('订单已打回')
+            await load()
+          } catch (e) {
+            message.error((e as Error).message)
+          } finally {
+            setBusyOrderId(null)
+          }
+        },
+      })
+    } catch { /* cancelled */ }
+  }
+
+  const loadLogs = async (orderId: string) => {
+    setLogsLoading(true)
+    try {
+      setWorkflowLogs(await api.workflowLogs(type, orderId))
+    } catch {
+      setWorkflowLogs([])
+    } finally {
+      setLogsLoading(false)
+    }
+  }
+
+  const openDetail = (o: Order) => {
+    setDetail(o)
+    setWorkflowLogs([])
+    setLogsExpanded(false)
+    void loadLogs(o.id)
   }
 
   const submitDraft = async (order: Order) => {
@@ -561,7 +662,7 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
       title: '操作', fixed: 'right' as const, width: 280,
       render: (_: unknown, o: Order) => (
         <Space size={4}>
-          <Button size="small" onClick={() => setDetail(o)}>查看</Button>
+          <Button size="small" onClick={() => openDetail(o)}>查看</Button>
           {!o.is_submitted && (
             <>
               <Button size="small" loading={busyOrderId === o.id} onClick={() => submitDraft(o)}>提交</Button>
@@ -572,7 +673,10 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
           {workflow && o.is_submitted && (
             <>
               {o.is_suspended ? (
-                <Button size="small" loading={busyOrderId === o.id} onClick={() => doAction(o, 'resume')}>恢复</Button>
+                <>
+                  <Button size="small" loading={busyOrderId === o.id} onClick={() => doAction(o, 'resume')}>恢复</Button>
+                  <Button size="small" loading={busyOrderId === o.id} onClick={() => doRollback(o)}>打回</Button>
+                </>
               ) : (
                 flow.indexOf(o.workflow_status || '') < flow.length - 1 && (
                   <Button size="small" type="primary" loading={busyOrderId === o.id} onClick={() => doAction(o, 'advance')}>
@@ -857,6 +961,55 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
                 size="small"
                 className="order-steps"
               />
+            )}
+            {detail.is_submitted && (
+              <div style={{ marginTop: 16 }}>
+                <div className="wf-log-section">
+                  <button type="button" className="wf-log-toggle-bar" onClick={() => setLogsExpanded((v) => !v)}>
+                    <span className="wf-log-title">流程日志</span>
+                    <span className="wf-log-latest">
+                      {workflowLogs[0]
+                        ? `${WF_ACTION_TEXT[workflowLogs[0].action] || workflowLogs[0].action}${workflowLogs[0].to_status ? ' · ' + (FLOW_TEXT[workflowLogs[0].to_status] || workflowLogs[0].to_status) : ''}`
+                        : '暂无记录'}
+                    </span>
+                    <span className="wf-log-toggle">{logsExpanded ? '收起 ▲' : '展开 ▼'}</span>
+                  </button>
+                  {logsExpanded && (
+                    <div className="wf-log-body">
+                      {logsLoading ? (
+                        <div style={{ textAlign: 'center', color: '#999', padding: 16 }}>加载中…</div>
+                      ) : workflowLogs.length === 0 ? (
+                        <div style={{ textAlign: 'center', color: '#999', padding: 16 }}>暂无流程日志</div>
+                      ) : (
+                        <Timeline
+                          items={workflowLogs.map((lg) => {
+                            const color = lg.action === 'SUSPEND' ? 'red' : lg.action === 'ROLLBACK' ? 'orange' : 'blue'
+                            return {
+                              color,
+                              children: (
+                                <div className="wf-log-bubble">
+                                  <div className="wf-log-head">
+                                    <span className="wf-log-action">{WF_ACTION_TEXT[lg.action] || lg.action}</span>
+                                    <span className="wf-log-time">{new Date(lg.created_at).toLocaleString('zh-CN')}</span>
+                                  </div>
+                                  {(lg.from_status || lg.to_status) && (
+                                    <div className="wf-log-flow">
+                                      {lg.from_status ? (FLOW_TEXT[lg.from_status] || lg.from_status) : '初始'}
+                                      {lg.to_status && lg.to_status !== lg.from_status ? ` → ${FLOW_TEXT[lg.to_status] || lg.to_status}` : ''}
+                                    </div>
+                                  )}
+                                  {lg.notes && <div className="wf-log-notes">{lg.notes}</div>}
+                                  <div className="wf-log-operator">操作人：{lg.operator}</div>
+                                </div>
+                              ),
+                            }
+                          })}
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
             <Descriptions bordered size="small" column={{ xs: 1, sm: 2 }} items={[
               { key: 'deliveryDate', label: '交付时间', children: text(detail.delivery_date) },
