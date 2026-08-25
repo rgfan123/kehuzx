@@ -79,6 +79,14 @@ WRITE_TOOL_NAMES = frozenset({
     "get_mcp_write_request",
 })
 
+FOLLOWUP_READ_TOOL_NAMES = frozenset({
+    "search_customers",
+    "get_customer_detail",
+    "search_demands",
+    "search_orders",
+    "get_order_detail",
+})
+
 
 def _has_scope(scope: str) -> bool:
     access_token = get_access_token()
@@ -109,9 +117,13 @@ class ScopedFastMCP(FastMCP):
         tools = await super().list_tools()
         if _has_scope("kehuzx:write"):
             return tools
+        if _has_scope("kehuzx:followup-read"):
+            return [tool for tool in tools if tool.name in FOLLOWUP_READ_TOOL_NAMES]
         return [tool for tool in tools if tool.name not in WRITE_TOOL_NAMES]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if _has_scope("kehuzx:followup-read") and name not in FOLLOWUP_READ_TOOL_NAMES:
+            raise ToolError("客户跟进服务身份无此工具权限")
         if name in WRITE_TOOL_NAMES and not _has_scope("kehuzx:write"):
             raise ToolError("当前服务身份无 Kehuzx 写权限")
         return await super().call_tool(name, arguments)
@@ -120,9 +132,15 @@ class ScopedFastMCP(FastMCP):
 class StaticServiceTokenVerifier:
     """Verify deployment-provided tokens without embedding credentials in code."""
 
-    def __init__(self, read_token: str | None, write_token: str | None):
+    def __init__(
+        self,
+        read_token: str | None,
+        write_token: str | None,
+        followup_read_token: str | None = None,
+    ):
         self._read_token = read_token
         self._write_token = write_token
+        self._followup_read_token = followup_read_token
 
     async def verify_token(self, token: str) -> AccessToken | None:
         if self._write_token and secrets.compare_digest(token, self._write_token):
@@ -131,6 +149,15 @@ class StaticServiceTokenVerifier:
                 client_id="zimu-worker",
                 subject="zimu-worker",
                 scopes=["kehuzx:read", "kehuzx:write"],
+            )
+        if self._followup_read_token and secrets.compare_digest(
+            token, self._followup_read_token
+        ):
+            return AccessToken(
+                token=token,
+                client_id="zimu-followup-agent",
+                subject="zimu-followup-agent",
+                scopes=["kehuzx:read", "kehuzx:followup-read"],
             )
         if self._read_token and secrets.compare_digest(token, self._read_token):
             return AccessToken(
@@ -151,6 +178,7 @@ mcp = ScopedFastMCP(
     token_verifier=StaticServiceTokenVerifier(
         settings.mcp_read_token,
         settings.mcp_write_token,
+        settings.mcp_followup_read_token,
     ),
     auth=AuthSettings(
         issuer_url=settings.mcp_issuer_url,

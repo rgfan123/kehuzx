@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session as SqlAlchemySession
 
+from app import mcp_server as mcp_server_module
 from app import mcp_write as mcp_write_module
 from app import models
 from app.config import Settings
@@ -267,10 +268,18 @@ def test_mcp_rejects_unauthenticated_initialize(mcp_client):
 
 def test_mcp_tool_visibility_follows_service_scope(mcp_client):
     reader_tools = _list_tools(mcp_client, "test-read-token")
+    followup_tools = _list_tools(mcp_client, "test-followup-read-token")
     writer_tools = _list_tools(mcp_client, "test-write-token")
 
     assert "search_customers" in reader_tools
     assert "create_customer" not in reader_tools
+    assert followup_tools == {
+        "search_customers",
+        "get_customer_detail",
+        "search_demands",
+        "search_orders",
+        "get_order_detail",
+    }
     assert "create_customer" in writer_tools
 
 
@@ -284,6 +293,18 @@ def test_read_service_cannot_call_hidden_write_tool(mcp_client):
 
     assert result["isError"] is True
     assert "无 Kehuzx 写权限" in result["content"][0]["text"]
+
+
+def test_followup_service_cannot_call_unapproved_read_tool(mcp_client):
+    result = _call_tool(
+        mcp_client,
+        "test-followup-read-token",
+        "get_dashboard",
+        {},
+    )
+
+    assert result["isError"] is True
+    assert "客户跟进服务身份无此工具权限" in result["content"][0]["text"]
 
 
 def test_create_customer_replay_returns_first_persisted_result(mcp_client):
@@ -903,6 +924,7 @@ def test_production_configuration_rejects_repository_default_secrets():
             app_environment="production",
             secret_key="khzx-dev-secret-change-in-production-2026",
             mcp_read_token="r" * 32,
+            mcp_followup_read_token="f" * 32,
             mcp_write_token="w" * 32,
             mcp_approval_signing_key="a" * 32,
         )
@@ -912,10 +934,14 @@ def test_production_configuration_rejects_repository_default_secrets():
     ("left", "right"),
     [
         ("secret_key", "mcp_read_token"),
+        ("secret_key", "mcp_followup_read_token"),
         ("secret_key", "mcp_write_token"),
         ("secret_key", "mcp_approval_signing_key"),
         ("mcp_read_token", "mcp_write_token"),
+        ("mcp_read_token", "mcp_followup_read_token"),
         ("mcp_read_token", "mcp_approval_signing_key"),
+        ("mcp_followup_read_token", "mcp_write_token"),
+        ("mcp_followup_read_token", "mcp_approval_signing_key"),
         ("mcp_write_token", "mcp_approval_signing_key"),
     ],
 )
@@ -923,6 +949,7 @@ def test_production_configuration_rejects_every_secret_collision(left, right):
     values = {
         "secret_key": "s" * 32,
         "mcp_read_token": "r" * 32,
+        "mcp_followup_read_token": "f" * 32,
         "mcp_write_token": "w" * 32,
         "mcp_approval_signing_key": "a" * 32,
     }
@@ -1708,11 +1735,17 @@ def test_sample_link_rejects_cross_customer_provenance(mcp_client):
 
 
 def test_rotated_service_tokens_reject_the_previous_credentials():
-    verifier = StaticServiceTokenVerifier("new-read-token", "new-write-token")
+    verifier = StaticServiceTokenVerifier(
+        "new-read-token", "new-write-token", "new-followup-read-token"
+    )
 
     assert asyncio.run(verifier.verify_token("test-read-token")) is None
     assert asyncio.run(verifier.verify_token("test-write-token")) is None
     assert asyncio.run(verifier.verify_token("new-read-token")).scopes == ["kehuzx:read"]
+    assert asyncio.run(verifier.verify_token("new-followup-read-token")).scopes == [
+        "kehuzx:read",
+        "kehuzx:followup-read",
+    ]
     assert asyncio.run(verifier.verify_token("new-write-token")).scopes == [
         "kehuzx:read",
         "kehuzx:write",

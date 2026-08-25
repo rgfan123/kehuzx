@@ -46,18 +46,21 @@ API 文档：http://127.0.0.1:8000/docs
 
 ### 3. MCP
 
-在 `backend/.env` 中为本地环境设置不同的 `MCP_READ_TOKEN` 和
-`MCP_WRITE_TOKEN`，需要测试写工具时再显式设置 `MCP_WRITE_ENABLED=1`：
+在 `backend/.env` 中为本地环境设置彼此不同的 `MCP_READ_TOKEN`、
+`MCP_FOLLOWUP_READ_TOKEN` 和 `MCP_WRITE_TOKEN`，需要测试写工具时再显式设置
+`MCP_WRITE_ENABLED=1`：
 
 ```powershell
 Set-Location backend
 ..\.venv\Scripts\python.exe -m app.mcp_server
 ```
 
-MCP 地址为 `http://127.0.0.1:9100/mcp`。Agent 客户端使用 read token，只能列出
-查询工具；确定性 Worker 使用 write token，并且每次写工具调用都必须传递
+MCP 地址为 `http://127.0.0.1:9100/mcp`。通用 Agent 客户端使用 read token，只能列出
+查询工具；子牧客户跟进 Agent 使用 followup read token，只能列出五个批准的客户、需求和
+订单查询工具；确定性 Worker 使用 write token，并且每次写工具调用都必须传递
 `write_context`。其中 Approval grant 必须由 Zimu 使用独立签名密钥签发；生产环境禁止
-复用仓库示例 secret，JWT、read token、write token 与 Approval 签名密钥均须独立配置。
+复用仓库示例 secret，JWT、read token、followup read token、write token 与 Approval
+签名密钥均须独立配置。
 
 ### 4. 前端
 

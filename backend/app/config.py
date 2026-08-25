@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     seed_demo: bool = False
     secret_key: str = "khzx-dev-secret-change-in-production-2026"
     mcp_read_token: str | None = None
+    mcp_followup_read_token: str | None = None
     mcp_write_token: str | None = None
     mcp_approval_signing_key: str | None = None
     mcp_issuer_url: str = "http://localhost:9100"
@@ -29,6 +30,7 @@ class Settings(BaseSettings):
         secrets = [
             self.secret_key,
             self.mcp_read_token,
+            self.mcp_followup_read_token,
             self.mcp_write_token,
             self.mcp_approval_signing_key,
         ]
@@ -37,6 +39,8 @@ class Settings(BaseSettings):
             or len(self.secret_key) < 32
             or not self.mcp_read_token
             or len(self.mcp_read_token) < 32
+            or not self.mcp_followup_read_token
+            or len(self.mcp_followup_read_token) < 32
             or not self.mcp_write_token
             or len(self.mcp_write_token) < 32
             or not self.mcp_approval_signing_key

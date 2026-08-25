@@ -2,6 +2,7 @@ import os
 
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["MCP_READ_TOKEN"] = "test-read-token"
+os.environ["MCP_FOLLOWUP_READ_TOKEN"] = "test-followup-read-token"
 os.environ["MCP_WRITE_TOKEN"] = "test-write-token"
 os.environ["MCP_APPROVAL_SIGNING_KEY"] = "test-approval-signing-key-32-bytes"
 os.environ["MCP_WRITE_ENABLED"] = "1"
