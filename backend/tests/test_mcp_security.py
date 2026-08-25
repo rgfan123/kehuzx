@@ -13,6 +13,7 @@ from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session as SqlAlchemySession
 
 from app import mcp_server as mcp_server_module
+from app import mcp_write as mcp_write_module
 from app import models
 from app.config import Settings
 from app.database import SessionLocal
@@ -888,6 +889,30 @@ def test_production_configuration_rejects_repository_default_secrets():
         )
 
 
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("secret_key", "mcp_read_token"),
+        ("secret_key", "mcp_write_token"),
+        ("secret_key", "mcp_approval_signing_key"),
+        ("mcp_read_token", "mcp_write_token"),
+        ("mcp_read_token", "mcp_approval_signing_key"),
+        ("mcp_write_token", "mcp_approval_signing_key"),
+    ],
+)
+def test_production_configuration_rejects_every_secret_collision(left, right):
+    values = {
+        "secret_key": "s" * 32,
+        "mcp_read_token": "r" * 32,
+        "mcp_write_token": "w" * 32,
+        "mcp_approval_signing_key": "a" * 32,
+    }
+    values[right] = values[left]
+
+    with pytest.raises(ValidationError, match="production secrets"):
+        Settings(_env_file=None, app_environment="production", **values)
+
+
 def test_stale_in_progress_write_requires_reconciliation_before_replay(mcp_client):
     write_context = _write_context("stale-write", "customer:stale-write")
     arguments = {
@@ -917,6 +942,41 @@ def test_stale_in_progress_write_requires_reconciliation_before_replay(mcp_clien
     payload = json.loads(replay["content"][0]["text"])
     assert payload["status"] == "RECONCILIATION_REQUIRED"
     assert payload["result"] is None
+
+
+def test_stale_reconciliation_cas_preserves_a_concurrent_success(mcp_client):
+    context = _write_context("stale-cas", "customer:stale-cas")
+    _successful_write(
+        mcp_client,
+        "create_customer",
+        {"write_context": context, "customer_name": "并发成功客户"},
+    )
+    with SessionLocal() as stale_db:
+        stale_request = stale_db.scalar(
+            select(models.McpWriteRequest).where(
+                models.McpWriteRequest.request_id == context["request_id"]
+            )
+        )
+        stale_request.status = "IN_PROGRESS"
+        stale_request.result_json = None
+        stale_request.updated_at = datetime.utcnow() - timedelta(minutes=5)
+        stale_db.commit()
+
+        with SessionLocal() as winner_db:
+            winner = winner_db.get(models.McpWriteRequest, stale_request.id)
+            winner.status = "SUCCEEDED"
+            winner.result_json = {"customer_id": "winner"}
+            winner_db.commit()
+
+        claim = mcp_write_module._handle_existing(
+            stale_db,
+            stale_request,
+            mcp_write_module.McpWriteContext.model_validate(context),
+            stale_request.payload_hash,
+        )
+
+    assert claim.response["status"] == "SUCCEEDED"
+    assert claim.response["result"] == {"customer_id": "winner"}
 
 
 def test_retryable_technical_failure_can_replay_the_same_authorized_request(
@@ -1115,6 +1175,42 @@ def test_forged_approval_grant_cannot_attribute_a_write(mcp_client):
     assert "APPROVAL_GRANT_INVALID" in result["content"][0]["text"]
 
 
+@pytest.mark.parametrize(
+    ("claim_name", "claim_value"),
+    [
+        ("approval_id", "   "),
+        ("operator_id", "\t"),
+        ("operator_name", "  "),
+        ("approval_id", "a" * 129),
+        ("operator_id", "o" * 129),
+        ("operator_name", "n" * 101),
+    ],
+)
+def test_approval_identity_claims_reject_blank_or_oversized_values(
+    mcp_client, claim_name, claim_value
+):
+    step = f"invalid-identity-{claim_name}-{len(claim_value)}"
+    arguments = _sign_write_arguments(
+        "create_customer",
+        {
+            "write_context": _write_context(step, f"customer:{step}"),
+            "customer_name": "不应创建的客户",
+        },
+    )
+    claims = jwt.get_unverified_claims(arguments["write_context"]["approval_grant"])
+    claims[claim_name] = claim_value
+    arguments["write_context"]["approval_grant"] = jwt.encode(
+        claims,
+        "test-approval-signing-key-32-bytes",
+        algorithm="HS256",
+    )
+
+    result = _call_tool(mcp_client, "test-write-token", "create_customer", arguments)
+
+    assert result["isError"] is True
+    assert "APPROVAL_GRANT_INVALID" in result["content"][0]["text"]
+
+
 def test_write_tools_reject_missing_business_entity_references(mcp_client):
     cases = [
         (
@@ -1214,6 +1310,65 @@ def test_commercial_terms_reject_customer_order_mismatch(mcp_client):
 
     assert result["isError"] is True
     assert "ENTITY_REFERENCE_INVALID" in result["content"][0]["text"]
+
+
+def test_order_terms_use_one_identity_with_or_without_explicit_customer(mcp_client):
+    customer = _successful_write(
+        mcp_client,
+        "create_customer",
+        {
+            "write_context": _write_context("terms-canonical-customer", "customer:terms-canonical"),
+            "customer_name": "商务条件统一键客户",
+        },
+    )
+    formal = _successful_write(
+        mcp_client,
+        "create_order_draft",
+        {
+            "write_context": _write_context("terms-canonical-order", "formal:terms-canonical"),
+            "order_type": "formal",
+            "name": "商务条件统一键订单",
+            "customer_id": customer["customer_id"],
+        },
+    )
+    first = _successful_write(
+        mcp_client,
+        "update_commercial_terms",
+        {
+            "write_context": _write_context(
+                "terms-canonical-first", f"formal:{formal['order_id']}"
+            ),
+            "order_type": "formal",
+            "order_id": formal["order_id"],
+            "payment_terms": "月结 30 天",
+        },
+    )
+    second = _successful_write(
+        mcp_client,
+        "update_commercial_terms",
+        {
+            "write_context": _write_context(
+                "terms-canonical-second", f"formal:{formal['order_id']}"
+            ),
+            "customer_id": customer["customer_id"],
+            "order_type": "formal",
+            "order_id": formal["order_id"],
+            "payment_terms": "月结 45 天",
+        },
+    )
+
+    assert second["term_id"] == first["term_id"]
+    with SessionLocal() as db:
+        terms = list(
+            db.scalars(
+                select(models.CommercialTerms).where(
+                    models.CommercialTerms.order_type == "formal",
+                    models.CommercialTerms.order_id == formal["order_id"],
+                )
+            )
+        )
+        assert len(terms) == 1
+        assert terms[0].payment_terms == "月结 45 天"
 
 
 def test_confirm_order_requires_the_approved_draft_version(mcp_client):

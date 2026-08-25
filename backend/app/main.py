@@ -1007,6 +1007,8 @@ def _register_order_routes(order_type: str):
         user: models.User = Depends(get_current_user),
     ):
         order = _get_order(order_type, order_id, db, for_update=True)
+        if order.is_submitted:
+            raise HTTPException(409, "已提交订单不能删除")
         save_log(db, "order", order.id, order.name, "delete",
                  get_operator_name(user), order.code,
                  {"name": order.name, "code": order.code})

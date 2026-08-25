@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     def validate_production_secrets(self):
         if self.app_environment != "production":
             return self
+        secrets = [
+            self.secret_key,
+            self.mcp_read_token,
+            self.mcp_write_token,
+            self.mcp_approval_signing_key,
+        ]
         invalid = (
             self.secret_key == "khzx-dev-secret-change-in-production-2026"
             or len(self.secret_key) < 32
@@ -33,10 +39,9 @@ class Settings(BaseSettings):
             or len(self.mcp_read_token) < 32
             or not self.mcp_write_token
             or len(self.mcp_write_token) < 32
-            or self.mcp_read_token == self.mcp_write_token
             or not self.mcp_approval_signing_key
             or len(self.mcp_approval_signing_key) < 32
-            or self.mcp_approval_signing_key in {self.mcp_read_token, self.mcp_write_token}
+            or len(set(secrets)) != len(secrets)
         )
         if invalid:
             raise ValueError(

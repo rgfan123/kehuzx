@@ -72,6 +72,13 @@ def test_order_snapshot_submit_suspend_resume_and_advance(client):
     resumed = client.post(f"/api/sample-orders/{order.json()['id']}/resume")
     assert resumed.json()["workflow_status"] == "FACTORY_COMMUNICATION"
     assert resumed.json()["is_suspended"] is False
+    blocked_delete = client.delete(f"/api/sample-orders/{order.json()['id']}")
+    assert blocked_delete.status_code == 409
+    assert client.get(f"/api/sample-orders/{order.json()['id']}").status_code == 200
+    workflow_logs = client.get(
+        f"/api/workflow-logs?order_type=sample&order_id={order.json()['id']}"
+    ).json()
+    assert workflow_logs
 
 
 def test_submit_validation_and_final_state(client):

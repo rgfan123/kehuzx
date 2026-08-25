@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from jose import JWTError, jwt
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
@@ -28,17 +28,25 @@ class McpWriteContext(BaseModel):
 
 
 class VerifiedApproval(BaseModel):
-    approval_id: str
-    operator_id: str
-    operator_name: str
-    logical_target: str
-    operation: str
-    payload_hash: str
+    approval_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(min_length=1, max_length=128)
+    operator_name: str = Field(min_length=1, max_length=100)
+    logical_target: str = Field(min_length=3, max_length=200)
+    operation: str = Field(min_length=1, max_length=100)
+    payload_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     draft_version: int = Field(ge=1)
     target_version: int | None = Field(default=None, ge=1)
-    request_id: str
-    idempotency_key: str
+    request_id: str = Field(min_length=8, max_length=128)
+    idempotency_key: str = Field(min_length=8, max_length=128)
     exp: int
+
+    @field_validator("approval_id", "operator_id", "operator_name")
+    @classmethod
+    def validate_identity(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("approval identity must not be blank")
+        return trimmed
 
 
 class WriteRequestStatus(StrEnum):
@@ -156,10 +164,29 @@ def _handle_existing(
             seconds=settings.mcp_write_in_progress_timeout_seconds
         )
         if request.updated_at <= stale_before:
-            request.status = WriteRequestStatus.RECONCILIATION_REQUIRED
-            request.error_code = "STALE_IN_PROGRESS"
-            request.error_message = "写请求可能已提交，必须先按请求或实体回读"
+            reconciled = db.scalar(
+                update(models.McpWriteRequest)
+                .where(
+                    models.McpWriteRequest.id == request.id,
+                    models.McpWriteRequest.status == WriteRequestStatus.IN_PROGRESS,
+                    models.McpWriteRequest.updated_at <= stale_before,
+                )
+                .values(
+                    status=WriteRequestStatus.RECONCILIATION_REQUIRED,
+                    error_code="STALE_IN_PROGRESS",
+                    error_message="写请求可能已提交，必须先按请求或实体回读",
+                )
+                .returning(models.McpWriteRequest.id)
+            )
+            if reconciled is None:
+                db.rollback()
+                db.expire_all()
+                return WriteClaim(
+                    response=_envelope(db.get(models.McpWriteRequest, request.id))
+                )
             db.commit()
+            db.expire_all()
+            request = db.get(models.McpWriteRequest, request.id)
         return WriteClaim(response=_envelope(request))
     claimed = db.scalar(
         update(models.McpWriteRequest)

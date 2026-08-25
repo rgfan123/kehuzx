@@ -744,11 +744,18 @@ def update_commercial_terms_service(db: Session, operator: str, *, customer_id: 
             422,
             "ENTITY_REFERENCE_INVALID: 订单不属于指定客户",
         )
-    query = select(models.CommercialTerms).order_by(models.CommercialTerms.created_at.desc())
-    query = query.where(models.CommercialTerms.customer_id == customer_id) if customer_id \
-        else query.where(models.CommercialTerms.customer_id.is_(None))
-    query = query.where(models.CommercialTerms.order_id == order_id) if order_id \
-        else query.where(models.CommercialTerms.order_id.is_(None))
+    if order is not None:
+        customer_id = order.customer_id
+        query = select(models.CommercialTerms).where(
+            models.CommercialTerms.order_type == order_type,
+            models.CommercialTerms.order_id == order_id,
+        )
+    else:
+        query = select(models.CommercialTerms).where(
+            models.CommercialTerms.customer_id == customer_id,
+            models.CommercialTerms.order_id.is_(None),
+        )
+    query = query.order_by(models.CommercialTerms.created_at.desc())
     term = db.scalar(query.with_for_update())
     if not term:
         term = models.CommercialTerms(customer_id=customer_id, order_type=order_type, order_id=order_id)
