@@ -1,10 +1,10 @@
 from pathlib import Path
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
+from alembic import command
+from alembic.config import Config
 from app.config import settings
 
 
@@ -15,7 +15,9 @@ def _config() -> Config:
 def test_commercial_terms_upgrade_preflight_and_downgrade_cleanup(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'migration.db'}"
     previous_url = settings.database_url
+    previous_role = settings.app_role
     settings.database_url = database_url
+    settings.app_role = "migrate"
     engine = create_engine(database_url)
     try:
         command.upgrade(_config(), "0004")
@@ -57,3 +59,21 @@ def test_commercial_terms_upgrade_preflight_and_downgrade_cleanup(tmp_path):
     finally:
         engine.dispose()
         settings.database_url = previous_url
+        settings.app_role = previous_role
+
+
+def test_alembic_config_accepts_reserved_characters_in_database_password():
+    from app.config import Settings
+
+    configured = Settings(
+        _env_file=None,
+        database_user="runtime",
+        database_password="p@ss:/%word",
+        database_host="db",
+        database_name="customer_orders",
+    ).database_url
+    config = _config()
+
+    config.set_main_option("sqlalchemy.url", configured.replace("%", "%%"))
+
+    assert config.get_main_option("sqlalchemy.url") == configured

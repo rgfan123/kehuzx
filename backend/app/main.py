@@ -22,6 +22,8 @@ from app.services import (
     suspend_order, update_order_from_payload, validate_submit,
 )
 
+settings.require_role("api")
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -151,8 +153,9 @@ def hard_delete_order(db: Session, order_type: str, order) -> None:
 
 
 @app.get("/api/health")
-def health():
-    return {"status": "ok", "app": settings.app_name}
+def health(db: Session = Depends(get_db)):
+    db.execute(select(1))
+    return {"status": "ok", "app": settings.app_name, "database": "ok"}
 
 
 # ── Dashboard ─────────────────────────────────────────────────────────

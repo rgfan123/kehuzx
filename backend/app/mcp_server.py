@@ -1333,4 +1333,5 @@ def get_mcp_write_request(
 
 
 if __name__ == "__main__":
+    settings.require_role("mcp")
     mcp.run(transport="streamable-http")

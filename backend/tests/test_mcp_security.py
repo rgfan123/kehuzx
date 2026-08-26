@@ -930,6 +930,47 @@ def test_production_configuration_rejects_repository_default_secrets():
         )
 
 
+def test_production_bootstrap_rejects_the_shipped_placeholder_password():
+    with pytest.raises(ValidationError, match="one-time strong credentials"):
+        Settings(
+            _env_file=None,
+            app_environment="production",
+            app_role="bootstrap",
+            bootstrap_admin_username="admin",
+            bootstrap_admin_password="replace_with_one_time_random_20_plus_characters",
+        )
+
+
+@pytest.mark.parametrize(
+    ("values", "secret"),
+    [
+        ({"database_password": "VERY-SECRET-DATABASE"}, "VERY-SECRET-DATABASE"),
+        (
+            {
+                "app_environment": "production",
+                "app_role": "bootstrap",
+                "bootstrap_admin_username": "admin",
+                "bootstrap_admin_password": "VERY-SECRET-BOOT",
+            },
+            "VERY-SECRET-BOOT",
+        ),
+        (
+            {
+                "app_environment": "production",
+                "app_role": "api",
+                "secret_key": "VERY-SECRET-APP",
+            },
+            "VERY-SECRET-APP",
+        ),
+    ],
+)
+def test_configuration_errors_never_echo_secret_inputs(values, secret):
+    with pytest.raises(ValidationError) as failure:
+        Settings(_env_file=None, **values)
+
+    assert secret not in str(failure.value)
+
+
 @pytest.mark.parametrize(
     ("left", "right"),
     [

@@ -1,7 +1,51 @@
-from sqlalchemy import select
+from unittest.mock import MagicMock
+
+from sqlalchemy import delete, select
 
 from app import models
+from app.auth import verify_password
+from app.bootstrap_admin import ensure_initial_admin
 from app.database import SessionLocal
+
+
+def test_health_checks_database(unauthenticated_client):
+    response = unauthenticated_client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "app": "客户订单中心",
+        "database": "ok",
+    }
+
+
+def test_bootstrap_admin_only_populates_an_empty_user_table():
+    with SessionLocal() as db:
+        db.execute(delete(models.User))
+        db.commit()
+        assert ensure_initial_admin(db, "ops-admin", "strong-password-123", "运营管理员")
+        assert not ensure_initial_admin(db, "other-admin", "other-password-123", "其他管理员")
+        users = list(db.scalars(select(models.User)))
+        assert len(users) == 1
+        assert users[0].username == "ops-admin"
+        assert verify_password("strong-password-123", users[0].password_hash)
+
+
+def test_bootstrap_takes_a_postgres_transaction_lock_before_counting_users():
+    db = MagicMock()
+    db.get_bind.return_value.dialect.name = "postgresql"
+    db.scalar.return_value = 1
+
+    assert not ensure_initial_admin(
+        db,
+        "admin-one",
+        "concurrent-strong-password",
+        "管理员",
+    )
+
+    lock_statement = str(db.execute.call_args.args[0])
+    assert "pg_advisory_xact_lock" in lock_statement
+    db.scalar.assert_called_once()
+    db.rollback.assert_called_once()
 
 
 def create_customer(client):
@@ -65,7 +109,10 @@ def test_order_snapshot_submit_suspend_resume_and_advance(client):
     assert workflow_page["total"] == 1
     advanced = client.post(f"/api/sample-orders/{order.json()['id']}/advance")
     assert advanced.json()["workflow_status"] == "FACTORY_COMMUNICATION"
-    suspended = client.post(f"/api/sample-orders/{order.json()['id']}/suspend", json={"reason": "客户暂停试样"})
+    suspended = client.post(
+        f"/api/sample-orders/{order.json()['id']}/suspend",
+        json={"reason": "客户暂停试样"},
+    )
     assert suspended.json()["is_suspended"] is True
     blocked = client.post(f"/api/sample-orders/{order.json()['id']}/advance")
     assert blocked.status_code == 409
@@ -98,7 +145,8 @@ def test_formal_order_is_independent_from_sample_order(client):
     assert formal.json()["items"][0]["product_name"] == "牛肩切片"
     assert formal.json()["items"][0]["source_sample_order_id"] is None
     assert client.delete(f"/api/sample-orders/{sample['id']}").status_code == 204
-    assert client.get(f"/api/formal-orders/{formal.json()['id']}").json()["items"][0]["product_name"] == "牛肩切片"
+    persisted = client.get(f"/api/formal-orders/{formal.json()['id']}").json()
+    assert persisted["items"][0]["product_name"] == "牛肩切片"
 
 
 def test_business_codes_are_unique_for_batch_creates(client):

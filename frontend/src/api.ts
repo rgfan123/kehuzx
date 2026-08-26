@@ -2,6 +2,7 @@ import type { Customer, DashboardData, Demand, LoginResponse, OperationLog, Orde
 
 const TOKEN_KEY = 'khzx-token'
 const USER_KEY = 'khzx-user'
+const APPLICATION_BASE = import.meta.env.BASE_URL.replace(/\/$/, '')
 
 export function getToken(): string | null { return localStorage.getItem(TOKEN_KEY) }
 export function setToken(token: string, user: User) {
@@ -23,11 +24,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (token) headers['Authorization'] = `Bearer ${token}`
 
-  const response = await fetch(url, { ...init, headers })
+  const response = await fetch(`${APPLICATION_BASE}${url}`, { ...init, headers })
 
   if (response.status === 401) {
     clearAuth()
-    window.location.href = '/login'
+    window.location.href = `${APPLICATION_BASE}/login`
     throw new Error('登录已过期')
   }
   if (!response.ok) {

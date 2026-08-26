@@ -1,0 +1,188 @@
+name: kehuzx
+
+x-runtime-database-environment: &runtime-database-environment
+  APP_ENVIRONMENT: production
+  DATABASE_USER: ${KEHUZX_RUNTIME_DB_USER:?set KEHUZX_RUNTIME_DB_USER}
+  DATABASE_PASSWORD: ${KEHUZX_RUNTIME_DB_PASSWORD:?set KEHUZX_RUNTIME_DB_PASSWORD}
+  DATABASE_HOST: db
+  DATABASE_PORT: "5432"
+  DATABASE_NAME: customer_orders
+
+x-owner-database-environment: &owner-database-environment
+  APP_ENVIRONMENT: production
+  DATABASE_USER: ${KEHUZX_POSTGRES_USER:?set KEHUZX_POSTGRES_USER}
+  DATABASE_PASSWORD: ${KEHUZX_POSTGRES_PASSWORD:?set KEHUZX_POSTGRES_PASSWORD}
+  DATABASE_HOST: db
+  DATABASE_PORT: "5432"
+  DATABASE_NAME: customer_orders
+
+services:
+  preflight:
+    image: postgres:16.10-alpine@sha256:029660641a0cfc575b14f336ba448fb8a75fd595d42e1fa316b9fb4378742297
+    environment:
+      KEHUZX_POSTGRES_USER: ${KEHUZX_POSTGRES_USER:?set KEHUZX_POSTGRES_USER}
+      KEHUZX_POSTGRES_PASSWORD: ${KEHUZX_POSTGRES_PASSWORD:?set KEHUZX_POSTGRES_PASSWORD}
+      KEHUZX_RUNTIME_DB_USER: ${KEHUZX_RUNTIME_DB_USER:?set KEHUZX_RUNTIME_DB_USER}
+      KEHUZX_RUNTIME_DB_PASSWORD: ${KEHUZX_RUNTIME_DB_PASSWORD:?set KEHUZX_RUNTIME_DB_PASSWORD}
+      KEHUZX_SECRET_KEY: ${KEHUZX_SECRET_KEY:?set KEHUZX_SECRET_KEY}
+      KEHUZX_MCP_READ_TOKEN: ${KEHUZX_MCP_READ_TOKEN:?set KEHUZX_MCP_READ_TOKEN}
+      KEHUZX_MCP_FOLLOWUP_READ_TOKEN: ${KEHUZX_MCP_FOLLOWUP_READ_TOKEN:?set KEHUZX_MCP_FOLLOWUP_READ_TOKEN}
+      KEHUZX_MCP_WRITE_TOKEN: ${KEHUZX_MCP_WRITE_TOKEN:?set KEHUZX_MCP_WRITE_TOKEN}
+      KEHUZX_MCP_APPROVAL_SIGNING_KEY: ${KEHUZX_MCP_APPROVAL_SIGNING_KEY:?set KEHUZX_MCP_APPROVAL_SIGNING_KEY}
+      KEHUZX_RELEASE_SHA: ${KEHUZX_RELEASE_SHA:?set KEHUZX_RELEASE_SHA}
+    volumes:
+      - ./deploy/preflight.sh:/usr/local/bin/kehuzx-preflight:ro
+    command: ["/bin/sh", "/usr/local/bin/kehuzx-preflight"]
+    restart: "no"
+
+  db:
+    image: postgres:16.10-alpine@sha256:029660641a0cfc575b14f336ba448fb8a75fd595d42e1fa316b9fb4378742297
+    environment:
+      POSTGRES_DB: customer_orders
+      POSTGRES_USER: ${KEHUZX_POSTGRES_USER:?set KEHUZX_POSTGRES_USER}
+      POSTGRES_PASSWORD: ${KEHUZX_POSTGRES_PASSWORD:?set KEHUZX_POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      preflight:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  provision-runtime:
+    image: postgres:16.10-alpine@sha256:029660641a0cfc575b14f336ba448fb8a75fd595d42e1fa316b9fb4378742297
+    environment:
+      PGHOST: db
+      PGDATABASE: customer_orders
+      PGUSER: ${KEHUZX_POSTGRES_USER:?set KEHUZX_POSTGRES_USER}
+      PGPASSWORD: ${KEHUZX_POSTGRES_PASSWORD:?set KEHUZX_POSTGRES_PASSWORD}
+      KEHUZX_RUNTIME_USER: ${KEHUZX_RUNTIME_DB_USER:?set KEHUZX_RUNTIME_DB_USER}
+      KEHUZX_RUNTIME_PASSWORD: ${KEHUZX_RUNTIME_DB_PASSWORD:?set KEHUZX_RUNTIME_DB_PASSWORD}
+    volumes:
+      - ./deploy/provision-runtime-role.sh:/usr/local/bin/provision-runtime-role:ro
+    command: ["/bin/sh", "/usr/local/bin/provision-runtime-role"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  migrate:
+    image: kehuzx-backend:${KEHUZX_RELEASE_SHA:?set KEHUZX_RELEASE_SHA}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      <<: *owner-database-environment
+      APP_ROLE: migrate
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      provision-runtime:
+        condition: service_completed_successfully
+    restart: "no"
+
+  bootstrap:
+    image: kehuzx-backend:${KEHUZX_RELEASE_SHA:?set KEHUZX_RELEASE_SHA}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    profiles: [bootstrap]
+    environment:
+      <<: *runtime-database-environment
+      APP_ROLE: bootstrap
+      BOOTSTRAP_ADMIN_USERNAME: ${KEHUZX_ADMIN_USERNAME:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${KEHUZX_ADMIN_PASSWORD:-}
+      BOOTSTRAP_ADMIN_DISPLAY_NAME: ${KEHUZX_ADMIN_DISPLAY_NAME:-系统管理员}
+    command: ["python", "-m", "app.bootstrap_admin"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  api:
+    image: kehuzx-backend:${KEHUZX_RELEASE_SHA:?set KEHUZX_RELEASE_SHA}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      <<: *runtime-database-environment
+      APP_ROLE: api
+      CORS_ORIGINS: ${KEHUZX_CORS_ORIGINS:?set KEHUZX_CORS_ORIGINS}
+      SECRET_KEY: ${KEHUZX_SECRET_KEY:?set KEHUZX_SECRET_KEY}
+      SEED_DEMO: "false"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      default: {}
+      integration:
+        aliases: [kehuzx-api]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  mcp:
+    image: kehuzx-backend:${KEHUZX_RELEASE_SHA:?set KEHUZX_RELEASE_SHA}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      <<: *runtime-database-environment
+      APP_ROLE: mcp
+      MCP_READ_TOKEN: ${KEHUZX_MCP_READ_TOKEN:?set KEHUZX_MCP_READ_TOKEN}
+      MCP_FOLLOWUP_READ_TOKEN: ${KEHUZX_MCP_FOLLOWUP_READ_TOKEN:?set KEHUZX_MCP_FOLLOWUP_READ_TOKEN}
+      MCP_WRITE_TOKEN: ${KEHUZX_MCP_WRITE_TOKEN:?set KEHUZX_MCP_WRITE_TOKEN}
+      MCP_APPROVAL_SIGNING_KEY: ${KEHUZX_MCP_APPROVAL_SIGNING_KEY:?set KEHUZX_MCP_APPROVAL_SIGNING_KEY}
+      MCP_WRITE_ENABLED: ${KEHUZX_MCP_WRITE_ENABLED:?set KEHUZX_MCP_WRITE_ENABLED}
+      MCP_ISSUER_URL: http://kehuzx-mcp:9100
+      MCP_RESOURCE_SERVER_URL: http://kehuzx-mcp:9100/mcp
+    command: ["python", "-m", "app.mcp_server"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      default: {}
+      integration:
+        aliases: [kehuzx-mcp]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',9100),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    image: kehuzx-web:${KEHUZX_RELEASE_SHA:?set KEHUZX_RELEASE_SHA}
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      default: {}
+      integration:
+        aliases: [kehuzx-web]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+
+networks:
+  integration:
+    external: true
+    name: ${ZIMU_KEHUZX_NETWORK:-zimu-kehuzx-private}

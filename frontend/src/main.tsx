@@ -20,7 +20,9 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       components: { Table: { headerBg: '#F6F8FA', headerColor: '#475467' }, Menu: { itemBorderRadius: 6 } },
     }}>
       <App>
-        <BrowserRouter><AppShell /></BrowserRouter>
+        <BrowserRouter basename={import.meta.env.BASE_URL.replace(/\/$/, '') || undefined}>
+          <AppShell />
+        </BrowserRouter>
       </App>
     </ConfigProvider>
   </React.StrictMode>,
