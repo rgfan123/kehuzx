@@ -866,6 +866,71 @@ def test_order_write_rejects_missing_customer_reference(mcp_client):
     assert "ENTITY_REFERENCE_INVALID" in result["content"][0]["text"]
 
 
+def test_sample_request_requires_an_active_customer_without_partial_business_writes(
+    mcp_client,
+):
+    tools = _list_tool_definitions(mcp_client, "test-write-token")
+    assert "customer_id" in tools["create_sample_request"]["inputSchema"]["required"]
+
+    omitted = _call_tool(
+        mcp_client,
+        "test-write-token",
+        "create_sample_request",
+        {
+            "write_context": _write_context(
+                "sample-customer-omitted", "sample:customer-omitted"
+            ),
+            "sample_name": "缺少客户的样品",
+        },
+    )
+    assert omitted["isError"] is True
+    assert "customer_id" in omitted["content"][0]["text"]
+
+    with SessionLocal() as db:
+        deleted_customer = models.Customer(code="KH-DELETED", name="已删除客户")
+        db.add(deleted_customer)
+        db.flush()
+        deleted_customer.deleted_at = datetime.utcnow()
+        db.commit()
+        deleted_customer_id = deleted_customer.id
+
+    cases = [
+        ("empty", ""),
+        ("blank", "   "),
+        ("missing", "missing-customer-id"),
+        ("deleted", deleted_customer_id),
+    ]
+    for suffix, customer_id in cases:
+        with SessionLocal() as db:
+            counts_before = (
+                db.query(models.SampleOrder).count(),
+                db.query(models.SampleOrderItem).count(),
+                db.query(models.OperationLog).count(),
+            )
+
+        result = _call_tool(
+            mcp_client,
+            "test-write-token",
+            "create_sample_request",
+            {
+                "write_context": _write_context(
+                    f"sample-customer-{suffix}", f"sample:customer-{suffix}"
+                ),
+                "customer_id": customer_id,
+                "sample_name": "无效客户的样品",
+            },
+        )
+
+        assert result["isError"] is True
+        assert "ENTITY_REFERENCE_INVALID" in result["content"][0]["text"]
+        with SessionLocal() as db:
+            assert (
+                db.query(models.SampleOrder).count(),
+                db.query(models.SampleOrderItem).count(),
+                db.query(models.OperationLog).count(),
+            ) == counts_before
+
+
 def test_malformed_business_values_are_permanent_payload_rejections(mcp_client):
     context = _write_context("invalid-date", "formal:invalid-date")
     result = _call_tool(

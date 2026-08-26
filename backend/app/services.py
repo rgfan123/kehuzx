@@ -193,8 +193,13 @@ def require_order_type(order_type: str) -> str:
 
 
 def require_customer_reference(db: Session, customer_id: str | None) -> None:
-    if not customer_id:
+    if customer_id is None:
         return
+    if not customer_id.strip():
+        raise HTTPException(
+            422,
+            "ENTITY_REFERENCE_INVALID: Customer 必填且不能为空",
+        )
     exists = db.scalar(select(models.Customer.id).where(
         models.Customer.id == customer_id,
         models.Customer.deleted_at.is_(None),

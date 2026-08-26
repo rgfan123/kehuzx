@@ -1012,7 +1012,7 @@ def confirm_order(write_context: McpWriteContext, order_type: str, order_id: str
 @mcp.tool()
 def create_sample_request(
     write_context: McpWriteContext,
-    customer_id: str | None = None,
+    customer_id: str,
     sample_name: str | None = None,
     product_name: str | None = None,
     sku: str | None = None,
