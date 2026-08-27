@@ -1,3 +1,53 @@
+from unittest.mock import MagicMock
+
+from sqlalchemy import delete, select
+
+from app import models
+from app.auth import verify_password
+from app.bootstrap_admin import ensure_initial_admin
+from app.database import SessionLocal
+
+
+def test_health_checks_database(unauthenticated_client):
+    response = unauthenticated_client.get("/api/health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "app": "客户订单中心",
+        "database": "ok",
+    }
+
+
+def test_bootstrap_admin_only_populates_an_empty_user_table():
+    with SessionLocal() as db:
+        db.execute(delete(models.User))
+        db.commit()
+        assert ensure_initial_admin(db, "ops-admin", "strong-password-123", "运营管理员")
+        assert not ensure_initial_admin(db, "other-admin", "other-password-123", "其他管理员")
+        users = list(db.scalars(select(models.User)))
+        assert len(users) == 1
+        assert users[0].username == "ops-admin"
+        assert verify_password("strong-password-123", users[0].password_hash)
+
+
+def test_bootstrap_takes_a_postgres_transaction_lock_before_counting_users():
+    db = MagicMock()
+    db.get_bind.return_value.dialect.name = "postgresql"
+    db.scalar.return_value = 1
+
+    assert not ensure_initial_admin(
+        db,
+        "admin-one",
+        "concurrent-strong-password",
+        "管理员",
+    )
+
+    lock_statement = str(db.execute.call_args.args[0])
+    assert "pg_advisory_xact_lock" in lock_statement
+    db.scalar.assert_called_once()
+    db.rollback.assert_called_once()
+
+
 def create_customer(client):
     response = client.post("/api/customers", json={
         "name": "海港餐饮", "company_name": "海港餐饮有限公司", "contact_name": "陈经理",
@@ -23,7 +73,7 @@ def test_customer_demand_template_and_pagination(client):
         "unit_price": "48.50", "pricing_unit": "kg",
     })
     assert template.status_code == 201, template.text
-    assert template.json()["status"] == "DRAFT"
+    assert template.json()["status"] == "UNSUPPLIED"
     duplicate = client.post(f"/api/templates/{template.json()['id']}/duplicate")
     assert duplicate.status_code == 201
     page = client.get("/api/templates?page=1&pageSize=5").json()
@@ -59,13 +109,23 @@ def test_order_snapshot_submit_suspend_resume_and_advance(client):
     assert workflow_page["total"] == 1
     advanced = client.post(f"/api/sample-orders/{order.json()['id']}/advance")
     assert advanced.json()["workflow_status"] == "FACTORY_COMMUNICATION"
-    suspended = client.post(f"/api/sample-orders/{order.json()['id']}/suspend", json={"reason": "客户暂停试样"})
+    suspended = client.post(
+        f"/api/sample-orders/{order.json()['id']}/suspend",
+        json={"reason": "客户暂停试样"},
+    )
     assert suspended.json()["is_suspended"] is True
     blocked = client.post(f"/api/sample-orders/{order.json()['id']}/advance")
     assert blocked.status_code == 409
     resumed = client.post(f"/api/sample-orders/{order.json()['id']}/resume")
     assert resumed.json()["workflow_status"] == "FACTORY_COMMUNICATION"
     assert resumed.json()["is_suspended"] is False
+    blocked_delete = client.delete(f"/api/sample-orders/{order.json()['id']}")
+    assert blocked_delete.status_code == 409
+    assert client.get(f"/api/sample-orders/{order.json()['id']}").status_code == 200
+    workflow_logs = client.get(
+        f"/api/workflow-logs?order_type=sample&order_id={order.json()['id']}"
+    ).json()
+    assert workflow_logs
 
 
 def test_submit_validation_and_final_state(client):
@@ -85,7 +145,8 @@ def test_formal_order_is_independent_from_sample_order(client):
     assert formal.json()["items"][0]["product_name"] == "牛肩切片"
     assert formal.json()["items"][0]["source_sample_order_id"] is None
     assert client.delete(f"/api/sample-orders/{sample['id']}").status_code == 204
-    assert client.get(f"/api/formal-orders/{formal.json()['id']}").json()["items"][0]["product_name"] == "牛肩切片"
+    persisted = client.get(f"/api/formal-orders/{formal.json()['id']}").json()
+    assert persisted["items"][0]["product_name"] == "牛肩切片"
 
 
 def test_business_codes_are_unique_for_batch_creates(client):
@@ -176,3 +237,49 @@ def test_hard_delete_removes_records_but_keeps_copied_order_snapshot(client):
     assert snapshot["source_template_id"] is None
     assert client.delete(f"/api/demands/{demand['id']}").status_code == 204
     assert client.get(f"/api/demands/{demand['id']}").status_code == 404
+
+
+def test_reference_cleanup_invalidates_the_parent_order_version(client):
+    customer = create_customer(client)
+    supplier = client.post(
+        "/api/suppliers", json={"name": "待清理供应商", "status": "合作中"}
+    ).json()
+    template = client.post(
+        "/api/templates",
+        json={
+            "name": "待清理模板",
+            "customer_id": customer["id"],
+            "product_name": "牛肉",
+        },
+    ).json()
+    order = client.post(
+        "/api/formal-orders",
+        json={
+            "name": "来源清理版本订单",
+            "customer_id": customer["id"],
+            "items": [
+                {
+                    "source_template_id": template["id"],
+                    "supplier_id": supplier["id"],
+                }
+            ],
+        },
+    ).json()
+    with SessionLocal() as db:
+        item = db.scalar(
+            select(models.FormalOrderItem).where(
+                models.FormalOrderItem.order_id == order["id"]
+            )
+        )
+        item.source_template_id = template["id"]
+        db.commit()
+
+    assert client.delete(f"/api/templates/{template['id']}").status_code == 204
+    after_template = client.get(f"/api/formal-orders/{order['id']}").json()
+    assert after_template["version"] == order["version"] + 1
+    assert after_template["items"][0]["source_template_id"] is None
+
+    assert client.delete(f"/api/suppliers/{supplier['id']}").status_code == 204
+    after_supplier = client.get(f"/api/formal-orders/{order['id']}").json()
+    assert after_supplier["version"] == order["version"] + 2
+    assert after_supplier["items"][0]["supplier_id"] is None

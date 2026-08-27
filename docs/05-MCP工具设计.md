@@ -1,7 +1,7 @@
 # MCP 工具设计文档
 
-> 状态：已实现 ✅（Phase 1 全部 11 个查询工具已落地）
-> 范围：Phase 1 —— 11 个只读查询工具（不含预演类）
+> 状态：已实现 ✅（11 个查询工具 + 受认证写入与对账工具）
+> 范围：Agent 只读事实查询；确定性 Zimu Worker 在 Approval 之后执行写入
 
 ## 运行方式
 
@@ -13,7 +13,8 @@ python -m app.mcp_server
 - 监听 `http://0.0.0.0:9100/mcp`（streamable-http，团队多人共用）
 - 代码位置：[backend/app/mcp_server.py](../backend/app/mcp_server.py)
 - 依赖：`mcp==1.29.0`（注意：**不要**升级到 2.x，会破坏 FastAPI/starlette 兼容性）
-- 客户端接入时填 URL `http://<服务器IP>:9100/mcp`（Claude Desktop / Code 均可）
+- Python：3.11–3.13；当前锁定组合不支持 Python 3.14
+- 客户端必须使用 Bearer token；生产 MCP 只在私有 Docker 网络内提供
 
 > 端口说明：默认 9000 已被本机其他进程占用，故定为 9100。
 
@@ -23,7 +24,11 @@ python -m app.mcp_server
 |--------|------|
 | Transport | HTTP/SSE，团队多人共用 |
 | 工具粒度 | 业务语义，贴近用户自然语言 |
-| 写操作 | MCP 不落库，写操作走 `preview_*` 预演（Phase 2） |
+| Agent 权限 | read token，只列出 11 个查询工具 |
+| Worker 权限 | write token，列出写工具和 `get_mcp_write_request` |
+| 写操作 | 只由确定性 Worker 在有效 Approval 之后调用 |
+| 幂等 | operation + idempotency_key，payload hash 冲突即拒绝 |
+| 对账 | request_id 精确回读；陈旧 IN_PROGRESS 进入 RECONCILIATION_REQUIRED |
 | 分页 | 不用 page/pageSize，改用 `limit`（默认 20） |
 | 命名 | `search_*`（模糊查询）/ `get_*_detail`（详情）/ `preview_*`（预演） |
 
@@ -34,6 +39,49 @@ python -m app.mcp_server
 - **时间**：ISO 格式字符串，前端/AI 自行格式化。
 - **金额**：字符串，保留两位小数（如 `"45000.00"`）。
 - **指定记录**：详情类工具接受"编号或名称"二选一，内部自动匹配。
+- **写入归因**：每个写工具都要求 `write_context`，包含 idempotency key、request ID、
+  logical target 和 Zimu 签发的短期 Approval grant；Kehuzx 验签后才提取 Approval 与真实操作人。
+- **写入结果**：统一返回 `status`、`request_id`、`idempotency_key`、`result` 和错误字段。
+- **状态门禁**：`order_type` 只接受 `sample` / `formal`；订单状态只能进入下一合法阶段。
+- **失败语义**：明确业务拒绝为 `FAILED`；确定未提交的技术失败为 `FAILED_RETRYABLE`；
+  commit 结果不确定或陈旧的执行中请求为 `RECONCILIATION_REQUIRED`，必须先回读，不盲目重放。
+- **精确回读**：`get_mcp_write_request` 支持 request ID 或已落库外部实体类型/ID；
+  返回 payload hash、Approval、真实操作人、首次结果和错误状态。
+
+### Approval grant 跨仓契约
+
+Zimu 使用 HS256 与独立的 `MCP_APPROVAL_SIGNING_KEY` 签发短期 JWT。Kehuzx 要求下列
+claims 全部存在，并验证 `iss=zimu`、`aud=kehuzx-mcp` 与 `exp`：
+
+| claim | 语义 |
+|------|------|
+| `approval_id` | Zimu 的不可变 Approval ID |
+| `operator_id` / `operator_name` | 已认证人工主体，不接受模型自报 |
+| `logical_target` | `customer:<id>` / `sample:<id>` / `formal:<id>` 等目标 |
+| `operation` | 精确 MCP 写工具名 |
+| `payload_hash` | 下述规范化 payload 的 SHA-256 小写十六进制 |
+| `draft_version` | Zimu 被审批的 Business Follow-up Draft 版本，独立持久化 |
+| `target_version` | 可选的 Kehuzx 目标版本；草稿更新/确认时必须等于锁定后的当前订单版本 |
+| `request_id` / `idempotency_key` | 与 `write_context` 完全一致，重放不得换 request ID |
+
+payload 只包含工具业务参数，不含 `write_context`。规范化递归删除 JSON `null`，保留空数组
+（`items=[]` 表示清空明细，不能与省略 `items` 混同），把无小数部分的数字统一为整数，随后用
+UTF-8、Unicode 原文、键排序、无空格分隔符 `(',', ':')` 序列化。`create_order_draft`
+省略 `items` 时，工具边界的规范值是 `items=[]`。例如：
+
+```text
+payload:   {"order_id":"abc","order_type":"formal"}
+canonical: {"order_id":"abc","order_type":"formal"}
+sha256:    d86a321b08a5bb67e4eb6807869889471554ae8962c9ca473de2f76bd21bd597
+```
+
+同一 `operation + idempotency_key` 的合法重放必须沿用首次 `request_id`、Approval、操作人和
+服务身份。Zimu 草稿版本与 Kehuzx 订单版本属于两个独立命名空间，禁止混用。订单确认不是
+“已提交即成功”：版本漂移或已由另一请求提交都会拒绝并要求重新审批。
+
+服务 token 或 Approval 验签密钥轮换后必须重启 MCP 服务，使新 verifier 生效；部署验收需先用
+旧 token 请求 `/mcp` 并确认 401，再用新 token 完成 initialize/tools-list 只读探针。轮换不能
+只修改环境文件而继续复用旧进程。
 
 ## 2. 工具清单
 

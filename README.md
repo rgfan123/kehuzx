@@ -19,6 +19,7 @@
 
 - 前端：React 19、TypeScript、Vite、Ant Design 5、React Router
 - 后端：FastAPI、SQLAlchemy 2、Pydantic 2、Alembic
+- Python：3.11–3.13（当前依赖组合不支持 Python 3.14）
 - 正式数据库：PostgreSQL 16
 - 测试：Pytest、FastAPI TestClient、Playwright
 
@@ -43,15 +44,37 @@ Set-Location backend
 
 API 文档：http://127.0.0.1:8000/docs
 
-### 3. 前端
+### 3. MCP
+
+在 `backend/.env` 中为本地环境设置彼此不同的 `MCP_READ_TOKEN`、
+`MCP_FOLLOWUP_READ_TOKEN` 和 `MCP_WRITE_TOKEN`，需要测试写工具时再显式设置
+`MCP_WRITE_ENABLED=1`：
+
+```powershell
+Set-Location backend
+..\.venv\Scripts\python.exe -m app.mcp_server
+```
+
+MCP 地址为 `http://127.0.0.1:9100/mcp`。通用 Agent 客户端使用 read token，只能列出
+查询工具；子牧客户跟进 Agent 使用 followup read token，只能列出五个批准的客户、需求和
+订单查询工具；确定性 Worker 使用 write token，并且每次写工具调用都必须传递
+`write_context`。其中 Approval grant 必须由 Zimu 使用独立签名密钥签发；生产环境禁止
+复用仓库示例 secret，JWT、read token、followup read token、write token 与 Approval
+签名密钥均须独立配置。
+
+### 4. 前端
 
 ```powershell
 Set-Location frontend
-npm install
+npm ci
 npm run dev
 ```
 
 页面：http://127.0.0.1:5173
+
+前端工具链使用 Node.js `20.19+`（20.x）或 `22.12+`，Playwright 联调后端使用
+Python `3.11`–`3.13`。Windows 可将 Python 虚拟环境建在仓库根目录 `.venv`；若使用
+其他路径，运行 E2E 前设置 `KEHUZX_E2E_PYTHON` 为该环境的 `python.exe` 完整路径。
 
 ## 演示模式
 
@@ -75,12 +98,15 @@ $env:DATABASE_URL='sqlite:///:memory:'
 ..\.venv\Scripts\alembic.exe upgrade head
 
 Set-Location ..\frontend
+npm ci
 npm run lint
 npm run build
-npx playwright test
+npm run test:e2e
 ```
 
-Playwright 默认验证运行在 `http://127.0.0.1:5174` 的联调服务，可在 `frontend/playwright.config.ts` 调整。
+`npm run test:e2e` 会启动受控的 SQLite 演示后端（`127.0.0.1:8000`）与前端
+（`127.0.0.1:5174`），结束后自动关闭；启动失败时会保留对应服务日志。首次在新机器
+运行 Playwright 时先执行 `npx playwright install chromium`。
 
 ## 已确认业务规则
 
@@ -88,4 +114,4 @@ Playwright 默认验证运行在 `http://127.0.0.1:5174` 的联调服务，可�
 - 结账金额当前由使用者填写，允许为 0。
 - 样品订单完成后由使用者确认是否把模板更新为“已被供应”，不静默自动修改。
 - 正式订单可由模板创建，并预留来源样品订单字段。
-- 第一阶段使用固定操作人“本地管理员”，数据库和日志结构保留后续认证扩展空间。
+- REST 操作人来自登录用户；MCP 写操作人来自受认证 Zimu Worker 提交的 Approval 上下文。

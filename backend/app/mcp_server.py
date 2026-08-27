@@ -1,25 +1,32 @@
-"""MCP Server for 客户订单中心（Phase 1：只读查询工具）。
+"""Authenticated MCP server for 客户订单中心。
 
-提供 11 个业务语义查询工具，供 AI 客户端（Claude Desktop / Code 等）调用。
-复用 app.services / app.models，直连数据库，不经过 REST API。
+Agent 服务身份只能列出和调用业务查询工具。确定性 Zimu Worker 使用独立写 token，
+写操作必须携带经过 Approval 归因的 write_context，并持久化幂等与对账证据。
 
 运行方式（backend 目录下）：
     python -m app.mcp_server
 """
 
 import os
+import secrets
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from fastapi import HTTPException
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
-from mcp.server.fastmcp import FastMCP
-
 from app import models
+from app.config import settings
 from app.database import SessionLocal
 from app.enums import FORMAL_FLOW_TEXT, SAMPLE_FLOW_TEXT
+from app.mcp_write import McpWriteContext, VerifiedApproval, execute_write, get_write_request
 from app.services import (
     PRODUCT_FIELD_NAMES,
     append_business_note_service,
@@ -50,18 +57,134 @@ ENTITY_LABELS: dict[str, str] = {
 }
 
 INSTRUCTIONS = (
-    "这是「客户订单中心」系统的只读查询接口，用于肉类供应链的客户、需求、样品模板、"
-    "供应商与订单管理。所有工具均为只读查询，不会修改任何数据。"
+    "这是「客户订单中心」的受认证 MCP 接口，用于肉类供应链的客户、需求、样品模板、"
+    "供应商与订单管理。Agent read token 只能看到只读查询；写工具仅对确定性 Zimu Worker "
+    "开放，并要求 Approval 归因、持久幂等和请求回读。"
     "状态字段会同时返回原始值（如 SAMPLE_COMMUNICATION）和中文名称（如 样品沟通）。"
     "查询订单时可用订单编号（如 SO-260820-001）或订单名称二选一。"
 )
 
-mcp = FastMCP(
+WRITE_TOOL_NAMES = frozenset({
+    "create_customer",
+    "update_customer",
+    "create_order_draft",
+    "update_order_draft",
+    "confirm_order",
+    "create_sample_request",
+    "update_sample",
+    "update_business_status",
+    "update_commercial_terms",
+    "append_business_note",
+    "link_business_entities",
+    "get_mcp_write_request",
+})
+
+FOLLOWUP_READ_TOOL_NAMES = frozenset({
+    "search_customers",
+    "get_customer_detail",
+    "search_demands",
+    "search_orders",
+    "get_order_detail",
+})
+
+
+def _has_scope(scope: str) -> bool:
+    access_token = get_access_token()
+    return access_token is not None and scope in access_token.scopes
+
+
+def _canonical_business_entity_type(entity_type: str) -> str:
+    normalized = (entity_type or "").strip().lower()
+    if normalized in {"sample", "sample_order"}:
+        return "sample"
+    if normalized in {"formal", "formal_order", "order"}:
+        return "formal"
+    if normalized in {"demand", "customer_demand", "customer_requirement"}:
+        return "demand"
+    return normalized
+
+
+def _strict_order_type(order_type: str | None) -> str:
+    if order_type not in {"sample", "formal"}:
+        raise ToolError("ORDER_TYPE_INVALID: order_type 只接受 sample 或 formal")
+    return order_type
+
+
+class ScopedFastMCP(FastMCP):
+    """Keep write tools outside the Agent-facing MCP interface."""
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        if _has_scope("kehuzx:write"):
+            return tools
+        if _has_scope("kehuzx:followup-read"):
+            return [tool for tool in tools if tool.name in FOLLOWUP_READ_TOOL_NAMES]
+        return [tool for tool in tools if tool.name not in WRITE_TOOL_NAMES]
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if _has_scope("kehuzx:followup-read") and name not in FOLLOWUP_READ_TOOL_NAMES:
+            raise ToolError("客户跟进服务身份无此工具权限")
+        if name in WRITE_TOOL_NAMES and not _has_scope("kehuzx:write"):
+            raise ToolError("当前服务身份无 Kehuzx 写权限")
+        return await super().call_tool(name, arguments)
+
+
+class StaticServiceTokenVerifier:
+    """Verify deployment-provided tokens without embedding credentials in code."""
+
+    def __init__(
+        self,
+        read_token: str | None,
+        write_token: str | None,
+        followup_read_token: str | None = None,
+    ):
+        self._read_token = read_token
+        self._write_token = write_token
+        self._followup_read_token = followup_read_token
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if self._write_token and secrets.compare_digest(token, self._write_token):
+            return AccessToken(
+                token=token,
+                client_id="zimu-worker",
+                subject="zimu-worker",
+                scopes=["kehuzx:read", "kehuzx:write"],
+            )
+        if self._followup_read_token and secrets.compare_digest(
+            token, self._followup_read_token
+        ):
+            return AccessToken(
+                token=token,
+                client_id="zimu-followup-agent",
+                subject="zimu-followup-agent",
+                scopes=["kehuzx:read", "kehuzx:followup-read"],
+            )
+        if self._read_token and secrets.compare_digest(token, self._read_token):
+            return AccessToken(
+                token=token,
+                client_id="zimu-agent",
+                subject="zimu-agent",
+                scopes=["kehuzx:read"],
+            )
+        return None
+
+
+mcp = ScopedFastMCP(
     "客户订单中心",
     instructions=INSTRUCTIONS,
     host="0.0.0.0",
     port=9100,
     streamable_http_path="/mcp",
+    token_verifier=StaticServiceTokenVerifier(
+        settings.mcp_read_token,
+        settings.mcp_write_token,
+        settings.mcp_followup_read_token,
+    ),
+    auth=AuthSettings(
+        issuer_url=settings.mcp_issuer_url,
+        resource_server_url=settings.mcp_resource_server_url,
+        required_scopes=["kehuzx:read"],
+    ),
 )
 
 # ── Helpers ────────────────────────────────────────────────────────────
@@ -96,10 +219,6 @@ def _active(model: Any) -> Any:
 
 def _db() -> Session:
     return SessionLocal()
-
-
-# 写工具统一的操作者标记 + 开关
-MCP_OPERATOR = "MCP"
 
 
 def _require_write() -> None:
@@ -168,6 +287,7 @@ def _order_summary(order: Any, order_type: str) -> dict:
         "code": order.code,
         "name": order.name,
         "type": order_type,
+        "customer_id": order.customer_id,
         "customer_name": order.customer.name if order.customer else None,
         "workflow_status": order.workflow_status,
         "workflow_status_label": WORKFLOW_LABELS.get(order.workflow_status, order.workflow_status) if order.workflow_status else None,
@@ -647,6 +767,7 @@ def get_entity_logs(entity_type: str, entity_id: str) -> list:
 
 @mcp.tool()
 def create_customer(
+    write_context: McpWriteContext,
     customer_name: str,
     company_name: str | None = None,
     contact_name: str | None = None,
@@ -661,18 +782,32 @@ def create_customer(
 ) -> dict:
     """创建新客户。写入前建议先用 search_customers 查重，避免重复创建。source 为客户来源（如 企微/会议）。"""
     _require_write()
-    db = _db()
-    try:
+    payload = {
+        "customer_name": customer_name,
+        "company_name": company_name,
+        "contact_name": contact_name,
+        "phone": phone,
+        "wechat": wechat,
+        "address": address,
+        "industry": industry,
+        "category": category,
+        "status": status,
+        "source": source,
+        "remark": remark,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         customer = create_customer_service(
-            db, MCP_OPERATOR, name=customer_name,
+            db, approval.operator_name, name=customer_name,
             company_name=company_name, contact_name=contact_name, phone=phone,
             wechat=wechat, address=address, industry=industry, category=category,
             status=status, source=source, notes=remark,
         )
-        db.commit()
         return {"customer_id": customer.id, "code": customer.code, "name": customer.name}
-    finally:
-        db.close()
+
+    return execute_write(
+        "create_customer", write_context, payload, action, target_prefix="customer:"
+    )
 
 
 # ── 写工具 2：更新客户 ──────────────────────────────────────────────────
@@ -680,6 +815,7 @@ def create_customer(
 
 @mcp.tool()
 def update_customer(
+    write_context: McpWriteContext,
     customer_id: str,
     customer_name: str | None = None,
     company_name: str | None = None,
@@ -695,18 +831,37 @@ def update_customer(
 ) -> dict:
     """更新现有客户信息，仅更新传入的非空字段，不会重新创建客户。"""
     _require_write()
-    db = _db()
-    try:
+    payload = {
+        "customer_id": customer_id,
+        "customer_name": customer_name,
+        "company_name": company_name,
+        "contact_name": contact_name,
+        "phone": phone,
+        "wechat": wechat,
+        "address": address,
+        "industry": industry,
+        "category": category,
+        "status": status,
+        "source": source,
+        "remark": remark,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         customer = update_customer_service(
-            db, customer_id, MCP_OPERATOR,
+            db, customer_id, approval.operator_name,
             name=customer_name, company_name=company_name, contact_name=contact_name,
             phone=phone, wechat=wechat, address=address, industry=industry,
             category=category, status=status, source=source, notes=remark,
         )
-        db.commit()
         return {"customer_id": customer.id, "code": customer.code, "name": customer.name}
-    finally:
-        db.close()
+
+    return execute_write(
+        "update_customer",
+        write_context,
+        payload,
+        action,
+        expected_target=f"customer:{customer_id}",
+    )
 
 
 # ── 写工具 3：创建订单草稿 ──────────────────────────────────────────────
@@ -714,6 +869,7 @@ def update_customer(
 
 @mcp.tool()
 def create_order_draft(
+    write_context: McpWriteContext,
     order_type: str,
     name: str,
     customer_id: str | None = None,
@@ -726,17 +882,40 @@ def create_order_draft(
 ) -> dict:
     """创建订单草稿（未提交）。order_type 为 sample/formal。items 每项支持 sku/product_name/规格/数量/单价等字段（如 cut_length、quantity_per_unit、unit_price）。"""
     _require_write()
-    db = _db()
-    try:
-        order = create_order_draft_service(db, order_type, MCP_OPERATOR, {
+    order_type = _strict_order_type(order_type)
+    payload = {
+        "order_type": order_type,
+        "name": name,
+        "customer_id": customer_id,
+        "delivery_date": delivery_date,
+        "delivery_address": delivery_address,
+        "settlement_period": settlement_period,
+        "settlement_method": settlement_method,
+        "notes": notes,
+        "items": items or [],
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
+        order = create_order_draft_service(db, order_type, approval.operator_name, {
             "name": name, "customer_id": customer_id, "delivery_date": delivery_date,
             "delivery_address": delivery_address, "settlement_period": settlement_period,
             "settlement_method": settlement_method, "notes": notes, "items": items or [],
         })
-        db.commit()
-        return {"order_id": order.id, "order_no": order.code, "type": order_type, "status": "draft"}
-    finally:
-        db.close()
+        return {
+            "order_id": order.id,
+            "order_no": order.code,
+            "type": order_type,
+            "status": "draft",
+            "version": order.version,
+        }
+
+    return execute_write(
+        "create_order_draft",
+        write_context,
+        payload,
+        action,
+        target_prefix=f"{order_type.strip().lower()}:",
+    )
 
 
 # ── 写工具 4：更新订单草稿 ──────────────────────────────────────────────
@@ -744,6 +923,7 @@ def create_order_draft(
 
 @mcp.tool()
 def update_order_draft(
+    write_context: McpWriteContext,
     order_type: str,
     order_id: str,
     name: str | None = None,
@@ -757,34 +937,73 @@ def update_order_draft(
 ) -> dict:
     """继续补充/修改订单草稿（已提交订单不可改）。仅更新传入的非空字段。"""
     _require_write()
-    db = _db()
-    try:
-        order = update_order_draft_service(db, order_type, order_id, MCP_OPERATOR, {
+    order_type = _strict_order_type(order_type)
+    payload = {
+        "order_type": order_type,
+        "order_id": order_id,
+        "name": name,
+        "customer_id": customer_id,
+        "delivery_date": delivery_date,
+        "delivery_address": delivery_address,
+        "settlement_period": settlement_period,
+        "settlement_method": settlement_method,
+        "notes": notes,
+        "items": items,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
+        order = update_order_draft_service(
+            db, order_type, order_id, approval.operator_name, {
             "name": name, "customer_id": customer_id, "delivery_date": delivery_date,
             "delivery_address": delivery_address, "settlement_period": settlement_period,
             "settlement_method": settlement_method, "notes": notes, "items": items,
-        })
-        db.commit()
-        return {"order_id": order.id, "order_no": order.code, "status": "draft"}
-    finally:
-        db.close()
+        }, expected_version=approval.target_version or 0)
+        return {
+            "order_id": order.id,
+            "order_no": order.code,
+            "type": order_type,
+            "status": "draft",
+            "version": order.version,
+        }
+
+    return execute_write(
+        "update_order_draft",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{order_type.strip().lower()}:{order_id}",
+    )
 
 
 # ── 写工具 5：确认订单 ──────────────────────────────────────────────────
 
 
 @mcp.tool()
-def confirm_order(order_type: str, order_id: str) -> dict:
+def confirm_order(write_context: McpWriteContext, order_type: str, order_id: str) -> dict:
     """将订单草稿正式确认（提交）。幂等：已提交直接返回当前状态。注意：本工具只执行确认动作，不判断是否该确认。"""
     _require_write()
-    db = _db()
-    try:
-        order = submit_order_service(db, order_type, order_id, MCP_OPERATOR)
-        db.commit()
+    order_type = _strict_order_type(order_type)
+    payload = {"order_type": order_type, "order_id": order_id}
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
+        order = submit_order_service(
+            db,
+            order_type,
+            order_id,
+            approval.operator_name,
+            approval.target_version or 0,
+        )
         return {"order_id": order.id, "order_no": order.code,
-                "status": order.workflow_status, "is_submitted": True}
-    finally:
-        db.close()
+                "type": order_type, "status": order.workflow_status,
+                "is_submitted": True, "version": order.version}
+
+    return execute_write(
+        "confirm_order",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{order_type.strip().lower()}:{order_id}",
+    )
 
 
 # ── 写工具 6：创建样品需求 ──────────────────────────────────────────────
@@ -792,7 +1011,8 @@ def confirm_order(order_type: str, order_id: str) -> dict:
 
 @mcp.tool()
 def create_sample_request(
-    customer_id: str | None = None,
+    write_context: McpWriteContext,
+    customer_id: str,
     sample_name: str | None = None,
     product_name: str | None = None,
     sku: str | None = None,
@@ -808,8 +1028,23 @@ def create_sample_request(
 ) -> dict:
     """创建样品/打样记录（落到样品订单草稿）。规格/测试/反馈等后续可用 update_sample 补充。"""
     _require_write()
-    db = _db()
-    try:
+    payload = {
+        "customer_id": customer_id,
+        "sample_name": sample_name,
+        "product_name": product_name,
+        "sku": sku,
+        "quantity_per_unit": quantity_per_unit,
+        "quantity_unit": quantity_unit,
+        "unit_count": unit_count,
+        "specification": specification,
+        "requested_date": requested_date,
+        "expected_delivery_date": expected_delivery_date,
+        "testing_date": testing_date,
+        "requirements": requirements,
+        "remark": remark,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         note_parts = []
         if testing_date:
             note_parts.append(f"测试日期:{testing_date}")
@@ -817,7 +1052,7 @@ def create_sample_request(
             note_parts.append(f"要求:{requirements}")
         if remark:
             note_parts.append(remark)
-        order = create_order_draft_service(db, "sample", MCP_OPERATOR, {
+        order = create_order_draft_service(db, "sample", approval.operator_name, {
             "name": sample_name or product_name or "样品需求",
             "customer_id": customer_id,
             "delivery_date": expected_delivery_date or requested_date,
@@ -828,10 +1063,16 @@ def create_sample_request(
                 "unit_count": unit_count, "notes": specification,
             }] if (product_name or sku or quantity_per_unit is not None) else [],
         })
-        db.commit()
-        return {"sample_id": order.id, "sample_no": order.code, "status": "draft"}
-    finally:
-        db.close()
+        return {
+            "sample_id": order.id,
+            "sample_no": order.code,
+            "status": "draft",
+            "version": order.version,
+        }
+
+    return execute_write(
+        "create_sample_request", write_context, payload, action, target_prefix="sample:"
+    )
 
 
 # ── 写工具 7：更新样品 ──────────────────────────────────────────────────
@@ -839,6 +1080,7 @@ def create_sample_request(
 
 @mcp.tool()
 def update_sample(
+    write_context: McpWriteContext,
     sample_id: str,
     status: str | None = None,
     final_specification: str | None = None,
@@ -848,13 +1090,23 @@ def update_sample(
 ) -> dict:
     """更新样品状态或信息。status 为流程状态（SAMPLE_COMMUNICATION/FACTORY_COMMUNICATION/SAMPLE_PRODUCING/SAMPLE_COMPLETED/SAMPLE_DELIVERY/PRODUCT_CONFIRMED）。测试结果/反馈写入备注。"""
     _require_write()
-    db = _db()
-    try:
+    payload = {
+        "sample_id": sample_id,
+        "status": status,
+        "final_specification": final_specification,
+        "test_result": test_result,
+        "customer_feedback": customer_feedback,
+        "remark": remark,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         sample = _get_sample(db, sample_id)
         if not sample:
-            return {"error": "样品不存在"}
+            raise HTTPException(422, "ENTITY_REFERENCE_INVALID: 样品不存在或已删除")
         if status:
-            update_business_status_service(db, "sample", sample_id, status, MCP_OPERATOR, remark=remark)
+            update_business_status_service(
+                db, "sample", sample_id, status, approval.operator_name, remark=remark
+            )
         note_parts = []
         if final_specification:
             note_parts.append(f"最终规格:{final_specification}")
@@ -864,13 +1116,19 @@ def update_sample(
             note_parts.append(f"客户反馈:{customer_feedback}")
         if note_parts:
             append_business_note_service(db, "sample", sample_id, "\n".join(note_parts),
-                                         MCP_OPERATOR, source="sample_update")
-        db.commit()
+                                         approval.operator_name, source="sample_update")
+        db.flush()
         db.refresh(sample)
         return {"sample_id": sample.id, "sample_no": sample.code,
                 "status": sample.workflow_status or "draft"}
-    finally:
-        db.close()
+
+    return execute_write(
+        "update_sample",
+        write_context,
+        payload,
+        action,
+        expected_target=f"sample:{sample_id}",
+    )
 
 
 # ── 写工具 8：更新业务状态 ──────────────────────────────────────────────
@@ -878,6 +1136,7 @@ def update_sample(
 
 @mcp.tool()
 def update_business_status(
+    write_context: McpWriteContext,
     entity_type: str,
     entity_id: str,
     status: str,
@@ -885,14 +1144,27 @@ def update_business_status(
 ) -> dict:
     """更新业务所处阶段。entity_type: sample/formal（订单流程状态）/customer/demand（业务状态）。"""
     _require_write()
-    db = _db()
-    try:
-        obj = update_business_status_service(db, entity_type, entity_id, status, MCP_OPERATOR, remark)
-        db.commit()
+    payload = {
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "status": status,
+        "remark": remark,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
+        obj = update_business_status_service(
+            db, entity_type, entity_id, status, approval.operator_name, remark
+        )
         current = getattr(obj, "status", None) or getattr(obj, "workflow_status", None)
         return {"entity_type": entity_type, "entity_id": entity_id, "status": current}
-    finally:
-        db.close()
+
+    return execute_write(
+        "update_business_status",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{_canonical_business_entity_type(entity_type)}:{entity_id}",
+    )
 
 
 # ── 写工具 9：商务条件 ──────────────────────────────────────────────────
@@ -900,6 +1172,7 @@ def update_business_status(
 
 @mcp.tool()
 def update_commercial_terms(
+    write_context: McpWriteContext,
     customer_id: str | None = None,
     order_type: str | None = None,
     order_id: str | None = None,
@@ -915,19 +1188,46 @@ def update_commercial_terms(
 ) -> dict:
     """写入/更新商务条件（账期/对账日/付款日/信用天数/开票要求/MOQ/报价/目标价）。customer_id 或 order_id 至少一个。"""
     _require_write()
-    db = _db()
-    try:
+    if order_id:
+        order_type = _strict_order_type(order_type)
+    payload = {
+        "customer_id": customer_id,
+        "order_type": order_type,
+        "order_id": order_id,
+        "payment_terms": payment_terms,
+        "reconciliation_date": reconciliation_date,
+        "payment_date": payment_date,
+        "credit_days": credit_days,
+        "invoice_requirement": invoice_requirement,
+        "moq": moq,
+        "quoted_price": quoted_price,
+        "target_price": target_price,
+        "remark": remark,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         term = update_commercial_terms_service(
-            db, MCP_OPERATOR, customer_id=customer_id, order_type=order_type, order_id=order_id,
+            db, approval.operator_name,
+            customer_id=customer_id, order_type=order_type, order_id=order_id,
             payment_terms=payment_terms, reconciliation_date=reconciliation_date,
             payment_date=payment_date, credit_days=credit_days,
             invoice_requirement=invoice_requirement, moq=moq, quoted_price=quoted_price,
             target_price=target_price, remark=remark,
         )
-        db.commit()
         return {"term_id": term.id, "customer_id": term.customer_id, "order_id": term.order_id}
-    finally:
-        db.close()
+
+    expected_target = (
+        f"{(order_type or '').strip().lower()}:{order_id}"
+        if order_id
+        else f"customer:{customer_id}"
+    )
+    return execute_write(
+        "update_commercial_terms",
+        write_context,
+        payload,
+        action,
+        expected_target=expected_target,
+    )
 
 
 # ── 写工具 10：追加备注 ─────────────────────────────────────────────────
@@ -935,6 +1235,7 @@ def update_commercial_terms(
 
 @mcp.tool()
 def append_business_note(
+    write_context: McpWriteContext,
     entity_type: str,
     entity_id: str,
     content: str,
@@ -943,15 +1244,27 @@ def append_business_note(
 ) -> dict:
     """给业务对象追加一条沟通备注。entity_type: customer/demand/sample/formal。保留原始业务上下文。"""
     _require_write()
-    db = _db()
-    try:
+    payload = {
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "content": content,
+        "source": source,
+        "occurred_at": occurred_at,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
         note = append_business_note_service(db, entity_type, entity_id, content,
-                                            MCP_OPERATOR, source, occurred_at)
-        db.commit()
+                                            approval.operator_name, source, occurred_at)
         return {"note_id": note.id, "entity_type": note.entity_type,
                 "entity_id": note.entity_id, "created_at": _serialize(note.created_at)}
-    finally:
-        db.close()
+
+    return execute_write(
+        "append_business_note",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{_canonical_business_entity_type(entity_type)}:{entity_id}",
+    )
 
 
 # ── 写工具 11：建立业务关联 ─────────────────────────────────────────────
@@ -959,6 +1272,7 @@ def append_business_note(
 
 @mcp.tool()
 def link_business_entities(
+    write_context: McpWriteContext,
     source_type: str,
     source_id: str,
     target_type: str,
@@ -967,16 +1281,57 @@ def link_business_entities(
 ) -> dict:
     """建立业务对象关联。当前支持 source_type=sample、target_type=formal、relation_type=converted_to（样品订单→正式订单）。客户↔需求↔模板↔订单关系已由系统外键天然维护，无需单独调用。"""
     _require_write()
-    db = _db()
-    try:
-        link_business_entities_service(db, source_type, source_id, target_type, target_id,
-                                       relation_type, MCP_OPERATOR)
-        db.commit()
-        return {"linked": True, "source_id": source_id, "target_id": target_id,
-                "relation_type": relation_type}
-    finally:
-        db.close()
+    payload = {
+        "source_type": source_type,
+        "source_id": source_id,
+        "target_type": target_type,
+        "target_id": target_id,
+        "relation_type": relation_type,
+    }
+
+    def action(db: Session, approval: VerifiedApproval) -> dict[str, Any]:
+        target = link_business_entities_service(
+            db,
+            source_type,
+            source_id,
+            target_type,
+            target_id,
+            relation_type,
+            approval.operator_name,
+        )
+        return {
+            "linked": True,
+            "source_type": _canonical_business_entity_type(source_type),
+            "source_id": source_id,
+            "target_type": _canonical_business_entity_type(target_type),
+            "target_id": target_id,
+            "relation_type": relation_type,
+            "version": target.version,
+        }
+
+    return execute_write(
+        "link_business_entities",
+        write_context,
+        payload,
+        action,
+        expected_target=f"{_canonical_business_entity_type(target_type)}:{target_id}",
+    )
+
+
+# ── 写请求对账 ────────────────────────────────────────────────────────
+
+
+@mcp.tool()
+def get_mcp_write_request(
+    request_id: str | None = None,
+    external_entity_type: str | None = None,
+    external_entity_id: str | None = None,
+) -> dict:
+    """按 Zimu request_id 回读写请求的身份、幂等状态与首次结果。"""
+    _require_write()
+    return get_write_request(request_id, external_entity_type, external_entity_id)
 
 
 if __name__ == "__main__":
+    settings.require_role("mcp")
     mcp.run(transport="streamable-http")

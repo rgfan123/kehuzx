@@ -15,6 +15,7 @@ const SAMPLE_FLOW = ['SAMPLE_COMMUNICATION', 'FACTORY_COMMUNICATION', 'SAMPLE_PR
 const FORMAL_FLOW = ['ORDER_COMMUNICATION', 'FACTORY_COMMUNICATION', 'ORDER_PRODUCING', 'ORDER_COMPLETED', 'DELIVERED_TO_CUSTOMER']
 const FLOW_TEXT: Record<string, string> = { ...SAMPLE_FLOW_TEXT, ...FORMAL_FLOW_TEXT }
 const WF_ACTION_TEXT: Record<string, string> = { SUBMIT: '提交', ADVANCE: '推进', SUSPEND: '中止', RESUME: '恢复', ROLLBACK: '打回', STATUS_CHANGE: '状态变更' }
+const COPIED_TEMPLATE_KEY = 'copied-sample-template'
 
 const text = (value: unknown) => value === null || value === undefined || value === '' ? '无' : String(value)
 
@@ -59,7 +60,7 @@ function ProductEditModal({
     const tmpl = templates.find((t) => t.id === templateId) || null
     if (tmpl) {
       const productData = Object.fromEntries(
-        PRODUCT_KEYS.map((key) => [key, (tmpl as Record<string, unknown>)[key] ?? undefined])
+        PRODUCT_KEYS.map((key) => [key, tmpl[key] ?? undefined])
       )
       form.setFieldsValue({ ...productData, source_template_id: tmpl.id, source_template_name: tmpl.name })
     }
@@ -356,6 +357,48 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
     setProductModalOpen(true)
   }
 
+  const pasteCopiedTemplate = () => {
+    const raw = sessionStorage.getItem(COPIED_TEMPLATE_KEY)
+    if (!raw) {
+      message.warning('请先在样品模板页面复制模板')
+      return
+    }
+
+    let copiedId: string | undefined
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (typeof parsed === 'object' && parsed !== null && 'id' in parsed && typeof parsed.id === 'string') {
+        copiedId = parsed.id
+      }
+    } catch {
+      sessionStorage.removeItem(COPIED_TEMPLATE_KEY)
+    }
+
+    const template = templates.find((item) => item.id === copiedId)
+    if (!template) {
+      message.warning('复制的模板已不存在，请重新复制')
+      return
+    }
+    if (template.customer_id !== form.getFieldValue('customer_id')) {
+      message.warning('复制的模板不属于当前客户')
+      return
+    }
+
+    const productData = Object.fromEntries(
+      PRODUCT_KEYS.map((key) => [key, template[key] ?? undefined]),
+    )
+    const blankProductIndex = productItems.length === 1 && !productItems[0].product_name ? 0 : null
+    setEditingProductIndex(blankProductIndex)
+    setProductInitialValues({
+      ...productData,
+      source_template_id: template.id,
+      source_template_code: template.code,
+      source_template_name: template.name,
+      quantity_unit: 'kg',
+    })
+    setProductModalOpen(true)
+  }
+
   const confirmProduct = (item: Record<string, unknown>) => {
     const newItems = [...productItems]
     if (editingProductIndex !== null) {
@@ -622,7 +665,7 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
           thickness_unit: 'mm',
           price_currency: '元',
           ...Object.fromEntries(
-            PRODUCT_KEYS.map((key) => [key, (item as Record<string, unknown>)[key] ?? undefined])
+            PRODUCT_KEYS.map((key) => [key, item[key] ?? undefined])
           ),
         }
         await api.createTemplate(templateData)
@@ -822,6 +865,7 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
           <Divider orientation="left" style={{ margin: '8px 0 12px' }}>
             产品明细
             <Button type="link" size="small" onClick={() => openProductModal()} style={{ marginLeft: 8 }}>添加产品</Button>
+            <Button type="link" size="small" onClick={pasteCopiedTemplate}>粘贴模板</Button>
           </Divider>
 
           {productItems.length === 0 ? (
@@ -841,12 +885,12 @@ export default function OrdersPage({ type, workflow }: { type: 'sample' | 'forma
                   background: index % 2 === 0 ? '#fff' : '#fafbfc',
                 }}>
                   <div>
-                    <div style={{ fontWeight: 600 }}>{(item.product_name as string) || '未命名'}</div>
-                    <div style={{ fontSize: 12, color: '#999' }}>{item.product_category || ''} {item.processing_method || ''}</div>
+                    <div style={{ fontWeight: 600 }}>{text(item.product_name) === '无' ? '未命名' : text(item.product_name)}</div>
+                    <div style={{ fontSize: 12, color: '#999' }}>{text(item.product_category) === '无' ? '' : text(item.product_category)} {text(item.processing_method) === '无' ? '' : text(item.processing_method)}</div>
                   </div>
                   <div style={{ fontSize: 13 }}>{item.supplier_id ? suppliers.find((s) => s.id === item.supplier_id)?.name || '供应商' : '本公司'}</div>
                   <div style={{ fontSize: 13 }}>{item.quantity_per_unit ? `${item.quantity_per_unit} ${item.quantity_unit || ''}` : '-'}</div>
-                  <div style={{ fontSize: 13 }}>×{item.unit_count ?? 0}</div>
+                  <div style={{ fontSize: 13 }}>×{text(item.unit_count ?? 0)}</div>
                   <div style={{ fontSize: 13 }}>{item.unit_price ? `¥${item.unit_price}` : '-'}</div>
                   <Space size={4}>
                     <Button size="small" onClick={() => openProductModal(index)}>编辑</Button>

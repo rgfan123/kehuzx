@@ -212,6 +212,7 @@ class OrderOut(ORMModel):
     notes: str | None
     is_suspended: bool
     suspended_reason: str | None
+    version: int
     created_at: datetime
     updated_at: datetime
     items: list[dict[str, Any]] = Field(default_factory=list)

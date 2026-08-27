@@ -22,6 +22,8 @@ from app.services import (
     suspend_order, update_order_from_payload, validate_submit,
 )
 
+settings.require_role("api")
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -73,22 +75,76 @@ def hard_delete_demand(db: Session, demand: models.CustomerDemand) -> None:
     db.delete(demand)
 
 
+def _lock_draft_orders_referencing_items(
+    db: Session,
+    order_model,
+    item_model,
+    reference_filter,
+) -> list:
+    order_ids = select(item_model.order_id).where(reference_filter)
+    orders = list(db.scalars(
+        select(order_model)
+        .where(order_model.id.in_(order_ids), active(order_model))
+        .with_for_update()
+    ))
+    if any(order.is_submitted for order in orders):
+        raise HTTPException(409, "已提交订单的来源或供应商关联不能被删除")
+    return orders
+
+
+def _bump_order_versions(orders: list) -> None:
+    for order in orders:
+        order.version += 1
+
+
 def hard_delete_template(db: Session, template: models.SampleTemplate) -> None:
-    for item_model in (models.SampleOrderItem, models.FormalOrderItem):
-        db.execute(update(item_model).where(
-            item_model.source_template_id == template.id
-        ).values(source_template_id=None))
+    sample_orders = _lock_draft_orders_referencing_items(
+        db,
+        models.SampleOrder,
+        models.SampleOrderItem,
+        models.SampleOrderItem.source_template_id == template.id,
+    )
+    formal_orders = _lock_draft_orders_referencing_items(
+        db,
+        models.FormalOrder,
+        models.FormalOrderItem,
+        models.FormalOrderItem.source_template_id == template.id,
+    )
+    db.execute(update(models.SampleOrderItem).where(
+        models.SampleOrderItem.source_template_id == template.id
+    ).values(source_template_id=None))
+    db.execute(update(models.FormalOrderItem).where(
+        models.FormalOrderItem.source_template_id == template.id
+    ).values(source_template_id=None))
+    _bump_order_versions(sample_orders + formal_orders)
     db.delete(template)
 
 
 def hard_delete_order(db: Session, order_type: str, order) -> None:
     if order_type == "sample":
+        direct_order_ids = select(models.FormalOrder.id).where(
+            models.FormalOrder.source_sample_order_id == order.id
+        )
+        item_order_ids = select(models.FormalOrderItem.order_id).where(
+            models.FormalOrderItem.source_sample_order_id == order.id
+        )
+        parent_orders = list(db.scalars(
+            select(models.FormalOrder)
+            .where(
+                models.FormalOrder.id.in_(direct_order_ids.union(item_order_ids)),
+                active(models.FormalOrder),
+            )
+            .with_for_update()
+        ))
+        if any(parent.is_submitted for parent in parent_orders):
+            raise HTTPException(409, "已提交正式订单的样品来源不能被删除")
         db.execute(update(models.FormalOrder).where(
             models.FormalOrder.source_sample_order_id == order.id
         ).values(source_sample_order_id=None))
         db.execute(update(models.FormalOrderItem).where(
             models.FormalOrderItem.source_sample_order_id == order.id
         ).values(source_sample_order_id=None))
+        _bump_order_versions(parent_orders)
     db.execute(delete(models.OrderWorkflowLog).where(
         models.OrderWorkflowLog.order_type == order_type,
         models.OrderWorkflowLog.order_id == order.id,
@@ -97,8 +153,9 @@ def hard_delete_order(db: Session, order_type: str, order) -> None:
 
 
 @app.get("/api/health")
-def health():
-    return {"status": "ok", "app": settings.app_name}
+def health(db: Session = Depends(get_db)):
+    db.execute(select(1))
+    return {"status": "ok", "app": settings.app_name, "database": "ok"}
 
 
 # ── Dashboard ─────────────────────────────────────────────────────────
@@ -789,10 +846,25 @@ def delete_supplier(
         raise HTTPException(404, "供应商不存在")
     save_log(db, "supplier", supplier.id, supplier.name, "delete",
              get_operator_name(user), supplier.code, model_to_dict(supplier))
-    for item_model in (models.SampleOrderItem, models.FormalOrderItem):
-        db.execute(update(item_model).where(
-            item_model.supplier_id == supplier.id
-        ).values(supplier_id=None))
+    sample_orders = _lock_draft_orders_referencing_items(
+        db,
+        models.SampleOrder,
+        models.SampleOrderItem,
+        models.SampleOrderItem.supplier_id == supplier.id,
+    )
+    formal_orders = _lock_draft_orders_referencing_items(
+        db,
+        models.FormalOrder,
+        models.FormalOrderItem,
+        models.FormalOrderItem.supplier_id == supplier.id,
+    )
+    db.execute(update(models.SampleOrderItem).where(
+        models.SampleOrderItem.supplier_id == supplier.id
+    ).values(supplier_id=None))
+    db.execute(update(models.FormalOrderItem).where(
+        models.FormalOrderItem.supplier_id == supplier.id
+    ).values(supplier_id=None))
+    _bump_order_versions(sample_orders + formal_orders)
     db.delete(supplier)
     db.commit()
 
@@ -862,10 +934,11 @@ def _create_order(order_type, payload, db, operator):
     return order_to_dict(order)
 
 
-def _get_order(order_type, order_id, db):
+def _get_order(order_type, order_id, db, *, for_update=False):
     model = _order_model(order_type)
-    order = db.scalar(select(model).options(joinedload(model.customer)).where(
-        model.id == order_id, active(model)))
+    query = select(model).where(model.id == order_id, active(model))
+    query = query.with_for_update() if for_update else query.options(joinedload(model.customer))
+    order = db.scalar(query)
     if not order:
         raise HTTPException(404, "订单不存在")
     return order
@@ -912,13 +985,14 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         if order.is_submitted:
             raise HTTPException(409, "已提交订单不能按草稿编辑")
         old_data = {"name": order.name, "customer_id": order.customer_id,
                     "delivery_date": str(order.delivery_date) if order.delivery_date else None,
                     "settlement_amount": str(order.settlement_amount) if order.settlement_amount else None}
         update_order_from_payload(db, order, payload, order_type)
+        order.version += 1
         db.flush()
         new_data = {"name": order.name, "customer_id": order.customer_id,
                     "delivery_date": str(order.delivery_date) if order.delivery_date else None,
@@ -935,7 +1009,9 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
+        if order.is_submitted:
+            raise HTTPException(409, "已提交订单不能删除")
         save_log(db, "order", order.id, order.name, "delete",
                  get_operator_name(user), order.code,
                  {"name": order.name, "code": order.code})
@@ -948,7 +1024,7 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         if order.is_submitted:
             raise HTTPException(409, "订单已提交")
         validate_submit(order)
@@ -976,7 +1052,7 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         advance_order(db, order, order_type, get_operator_name(user),
                       notes=(payload.notes if payload else None))
         db.commit()
@@ -990,7 +1066,7 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         suspend_order(db, order, order_type, payload.reason, get_operator_name(user))
         db.commit()
         db.refresh(order)
@@ -1002,7 +1078,7 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         resume_order(db, order, order_type, get_operator_name(user))
         db.commit()
         db.refresh(order)
@@ -1015,7 +1091,7 @@ def _register_order_routes(order_type: str):
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ):
-        order = _get_order(order_type, order_id, db)
+        order = _get_order(order_type, order_id, db, for_update=True)
         rollback_order(db, order, order_type, payload.target_status,
                        get_operator_name(user), payload.notes)
         db.commit()
